@@ -2,10 +2,10 @@
 /*
  * Copyright (c) 2026 rxe CRIU migration. All rights reserved.
  *
- * Driver-private RXE_IB_OBJECT_MIGRATE uverbs object: the rxe arm of the
- * CRIU dump-side choreography. The generic restore path lives in the
- * UVERBS_OBJECT_RESTORE family; this object carries the dump-side queries
- * whose payloads are rxe-private.
+ * Driver-private RXE_IB_OBJECT_MIGRATE uverbs object: the RXE arm of the
+ * CRIU checkpoint and restore choreography. Generic object creation lives
+ * in UVERBS_OBJECT_RESTORE; this object carries RXE-private queries,
+ * datapath gating, and vHCA resume operations.
  *
  * The object carries FREEZE_DATAPATH and FREEZE_CONTEXT plus the
  * dump-side query verbs QUERY_QP and QUERY_CQ, the counterparts to
@@ -45,6 +45,7 @@ static int rxe_migrate_chk_qp_type(const struct ib_qp *ibqp)
 static int UVERBS_HANDLER(RXE_IB_METHOD_FREEZE_DATAPATH)(
 	struct uverbs_attr_bundle *attrs)
 {
+	struct ib_ucontext *ucontext;
 	struct ib_qp *ibqp;
 	struct rxe_qp *qp;
 	u8 freeze;
@@ -63,6 +64,10 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_FREEZE_DATAPATH)(
 			       RXE_IB_ATTR_FREEZE_DATAPATH_FREEZE);
 	if (err)
 		return err;
+	ucontext = ib_qp_ucontext(ibqp);
+	if (!freeze && ucontext && to_ruc(ucontext)->restore_mode &&
+	    !READ_ONCE(to_ruc(ucontext)->restore_finalized))
+		return -EAGAIN;
 
 	qp = to_rqp(ibqp);
 
@@ -108,6 +113,9 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_FREEZE_CONTEXT)(
 			       RXE_IB_ATTR_FREEZE_CONTEXT_FREEZE);
 	if (err)
 		return err;
+	if (!freeze && to_ruc(ucontext)->restore_mode &&
+	    !READ_ONCE(to_ruc(ucontext)->restore_finalized))
+		return -EAGAIN;
 
 	rxe = to_rdev(ucontext->device);
 	pool = &rxe->qp_pool;
@@ -147,8 +155,7 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_FREEZE_CONTEXT)(
 	return ret;
 }
 
-static int rxe_resume_vhca_cqs(struct rxe_dev *rxe,
-			       struct ib_ucontext *ucontext)
+static int rxe_resume_vhca_cqs(struct rxe_dev *rxe)
 {
 	struct rxe_pool *pool = &rxe->cq_pool;
 	struct rxe_pool_elem *elem;
@@ -166,7 +173,8 @@ static int rxe_resume_vhca_cqs(struct rxe_dev *rxe,
 			continue;
 		rcu_read_unlock();
 
-		if (cq->is_user && ib_cq_ucontext(&cq->ibcq) == ucontext) {
+		if (cq->is_user && ib_cq_ucontext(&cq->ibcq) &&
+		    to_ruc(ib_cq_ucontext(&cq->ibcq))->restore_mode) {
 			if (!cq->queue) {
 				err = -EINVAL;
 			} else {
@@ -197,8 +205,7 @@ static int rxe_resume_vhca_cqs(struct rxe_dev *rxe,
 	return 0;
 }
 
-static int rxe_resume_vhca_qps(struct rxe_dev *rxe,
-			       struct ib_ucontext *ucontext)
+static int rxe_resume_vhca_qps(struct rxe_dev *rxe)
 {
 	struct rxe_pool *pool = &rxe->qp_pool;
 	struct rxe_pool_elem *elem;
@@ -216,7 +223,8 @@ static int rxe_resume_vhca_qps(struct rxe_dev *rxe,
 			continue;
 		rcu_read_unlock();
 
-		if (!qp->is_user || ib_qp_ucontext(&qp->ibqp) != ucontext)
+		if (!qp->is_user || !ib_qp_ucontext(&qp->ibqp) ||
+		    !to_ruc(ib_qp_ucontext(&qp->ibqp))->restore_mode)
 			goto next;
 
 		spin_lock_irqsave(&qp->state_lock, flags);
@@ -244,6 +252,50 @@ next:
 	return 0;
 }
 
+static void rxe_resume_vhca_contexts(struct rxe_dev *rxe)
+{
+	struct rxe_pool *pool = &rxe->uc_pool;
+	struct rxe_pool_elem *elem;
+	unsigned long index = 0;
+
+	rcu_read_lock();
+	for (elem = xa_find(&pool->xa, &index, ULONG_MAX, XA_PRESENT);
+	     elem;
+	     elem = xa_find_after(&pool->xa, &index, ULONG_MAX, XA_PRESENT)) {
+		struct rxe_ucontext *uc = elem->obj;
+
+		if (uc->restore_mode)
+			WRITE_ONCE(uc->restore_finalized, true);
+	}
+	rcu_read_unlock();
+}
+
+static void rxe_resume_vhca_datapath(struct rxe_dev *rxe)
+{
+	struct rxe_pool *pool = &rxe->qp_pool;
+	struct rxe_pool_elem *elem;
+	unsigned long index = 0;
+
+	rcu_read_lock();
+	for (elem = xa_find(&pool->xa, &index, ULONG_MAX, XA_PRESENT);
+	     elem;
+	     elem = xa_find_after(&pool->xa, &index, ULONG_MAX, XA_PRESENT)) {
+		struct rxe_qp *qp = elem->obj;
+
+		if (!kref_get_unless_zero(&elem->ref_cnt))
+			continue;
+		rcu_read_unlock();
+
+		if (qp->is_user && ib_qp_ucontext(&qp->ibqp) &&
+		    to_ruc(ib_qp_ucontext(&qp->ibqp))->restore_mode)
+			rxe_qp_resume(qp);
+
+		rxe_put(qp);
+		rcu_read_lock();
+	}
+	rcu_read_unlock();
+}
+
 static int UVERBS_HANDLER(RXE_IB_METHOD_RESUME_VHCA)(struct uverbs_attr_bundle *attrs)
 {
 	struct ib_ucontext *ucontext = ib_uverbs_get_ucontext(attrs);
@@ -256,11 +308,18 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_RESUME_VHCA)(struct uverbs_attr_bundle *
 		return -EACCES;
 
 	rxe = to_rdev(ucontext->device);
-	err = rxe_resume_vhca_cqs(rxe, ucontext);
+	err = rxe_resume_vhca_cqs(rxe);
 	if (err)
 		return err;
 
-	return rxe_resume_vhca_qps(rxe, ucontext);
+	err = rxe_resume_vhca_qps(rxe);
+	if (err)
+		return err;
+
+	/* Do not make any restored context runnable until all are ready. */
+	rxe_resume_vhca_contexts(rxe);
+	rxe_resume_vhca_datapath(rxe);
+	return 0;
 }
 
 /*
