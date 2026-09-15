@@ -260,8 +260,8 @@ creates. CRIU subsequently maps the new RXE queues and restores their bytes
 through its memory path.
 
 After the queue mappings and other process memory have been restored,
-DATAPATH_FREEZE(false) reconstructs queue->index from the shared queue headers
-and resumes the datapath.
+RESUME_VHCA reconstructs queue->index from the shared queue headers and resumes
+the datapath.
 
 # 5. Queue bytes
 
@@ -319,19 +319,18 @@ Restore happens in this order:
    empty RXE queue buffers with the saved geometry and mmap offsets.
 2. CRIU maps those buffers at the saved virtual addresses.
 
-Step [3] is new and step [4] needs to have DATAPATH_FREEZE removed and the
-work move to RESUME_VHCA.
+Step [3] is new.
 
 3. CRIU copies the saved queue bytes from its page images into the mappings.
    If a queue had multiple mappings, CRIU recreates that sharing.
-4. CRIU calls DATAPATH_FREEZE(false) after every queue has been populated.
+4. CRIU calls RESUME_VHCA after every queue has been populated.
 
 Follow vfmig design so that VHCA loading comes after graph reconstruction on
 RESTORE. RESTORE allocations destination queue buffers and CRIU maps those
 buffers and populates them from the page images.
 
 queue->index is private kernel state, so it is not present in the page image.
-During DATAPATH_FREEZE(false) RXE rebuilds it from the restored queue header:
+During RESUME_VHCA RXE rebuilds it from the restored queue header:
 
 - QUEUE_TYPE_FROM_CLIENT: use consumer_index;
 - QUEUE_TYPE_TO_CLIENT: use producer_index.
@@ -363,7 +362,7 @@ Restore:
 4. restore uverbs files and contexts
 5. RESTORE operations recreate and associate uobjects
 6. restore process memory and queue state
-7. DATAPATH_FREEZE(false) applies remaining state and starts the datapath
+7. RESUME_VHCA applies remaining state and starts the datapath
 8. release application tasks
 
 The datapath remains frozen until all memory RXE can access is restored.
@@ -402,8 +401,7 @@ page images       process memory, including RXE queue mappings
    QP, CQ, and responder state during the corresponding RESTORE operation.
 4. Move provider blob streaming into CRIU's RDMA layer and add support for
    saving and restoring verified RXE queue VMAs.
-5. Reconstruct queue indices and resume the datapath in
-   DATAPATH_FREEZE(false).
+5. Reconstruct queue indices and resume the datapath in RESUME_VHCA.
 6. Remove queue contents from object UHW, remove the EXCLUSIVE/SHAREABLE API,
    and delete RXE plugin code replaced by the common paths.
 

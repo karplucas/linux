@@ -4,13 +4,11 @@
  *
  * Driver-private RXE_IB_OBJECT_MIGRATE uverbs object: the RXE arm of the
  * CRIU checkpoint and restore choreography. Generic object creation lives
- * in UVERBS_OBJECT_RESTORE; this object carries RXE-private queries,
- * datapath gating, and vHCA resume operations.
+ * in UVERBS_OBJECT_RESTORE; this object carries RXE-private queries and
+ * vHCA suspend and resume operations.
  *
- * The object carries FREEZE_DATAPATH and FREEZE_CONTEXT plus the
- * dump-side query verbs QUERY_QP and QUERY_CQ, the counterparts to
- * UVERBS_METHOD_RESTORE_QP / RESTORE_CQ. FREEZE_DATAPATH parks one QP;
- * FREEZE_CONTEXT parks every user QP owned by the calling uverbs fd.
+ * QUERY_QP and QUERY_CQ are the dump-side counterparts to
+ * UVERBS_METHOD_RESTORE_QP and UVERBS_METHOD_RESTORE_CQ.
  */
 
 #include <rdma/uverbs_ioctl.h>
@@ -676,53 +674,6 @@ static int rxe_migrate_chk_qp_type(const struct ib_qp *ibqp)
 }
 
 /*
- * FREEZE_DATAPATH: non-destructively park (freeze=1) or unpark
- * (freeze=0) a user QP's datapath so the dumper can take a coherent
- * PSN/cursor snapshot. rxe_qp_pause/resume are idempotent, so a repeated
- * freeze or thaw is harmless.
- */
-static int UVERBS_HANDLER(RXE_IB_METHOD_FREEZE_DATAPATH)(
-	struct uverbs_attr_bundle *attrs)
-{
-	struct ib_ucontext *ucontext;
-	struct ib_qp *ibqp;
-	struct rxe_qp *qp;
-	u8 freeze;
-	int err;
-
-	ibqp = uverbs_attr_get_obj(attrs,
-				   RXE_IB_ATTR_FREEZE_DATAPATH_QP_HANDLE);
-	if (IS_ERR(ibqp))
-		return PTR_ERR(ibqp);
-
-	err = rxe_migrate_chk_qp_type(ibqp);
-	if (err)
-		return err;
-
-	err = uverbs_copy_from(&freeze, attrs,
-			       RXE_IB_ATTR_FREEZE_DATAPATH_FREEZE);
-	if (err)
-		return err;
-	ucontext = ib_qp_ucontext(ibqp);
-	if (!freeze && ucontext && to_ruc(ucontext)->restore_mode &&
-	    !READ_ONCE(to_ruc(ucontext)->restore_finalized))
-		return -EAGAIN;
-
-	qp = to_rqp(ibqp);
-
-	/* Only user QPs carry the datapath CRIU freezes. */
-	if (!qp->is_user)
-		return -ENXIO;
-
-	if (freeze)
-		rxe_qp_pause(qp);
-	else
-		rxe_qp_resume(qp);
-
-	return 0;
-}
-
-/*
  * Ucontext-scoped freeze-all: pause (or resume) every user QP owned by
  * the calling uverbs fd in a single call, for CRIU's early
  * CHECKPOINT_DEVICES hook (one ioctl, before per-QP fds are dumped).
@@ -1138,16 +1089,6 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_CQ)(
 }
 
 DECLARE_UVERBS_NAMED_METHOD(
-	RXE_IB_METHOD_FREEZE_DATAPATH,
-	UVERBS_ATTR_IDR(RXE_IB_ATTR_FREEZE_DATAPATH_QP_HANDLE,
-			UVERBS_OBJECT_QP,
-			UVERBS_ACCESS_READ,
-			UA_MANDATORY),
-	UVERBS_ATTR_PTR_IN(RXE_IB_ATTR_FREEZE_DATAPATH_FREEZE,
-			   UVERBS_ATTR_TYPE(u8),
-			   UA_MANDATORY));
-
-DECLARE_UVERBS_NAMED_METHOD(
 	RXE_IB_METHOD_FREEZE_CONTEXT,
 	UVERBS_ATTR_PTR_IN(RXE_IB_ATTR_FREEZE_CONTEXT_FREEZE,
 			   UVERBS_ATTR_TYPE(u8),
@@ -1218,7 +1159,6 @@ DECLARE_UVERBS_NAMED_METHOD(
 
 DECLARE_UVERBS_GLOBAL_METHODS(
 	RXE_IB_OBJECT_MIGRATE,
-	&UVERBS_METHOD(RXE_IB_METHOD_FREEZE_DATAPATH),
 	&UVERBS_METHOD(RXE_IB_METHOD_QUERY_QP),
 	&UVERBS_METHOD(RXE_IB_METHOD_QUERY_CQ),
 	&UVERBS_METHOD(RXE_IB_METHOD_FREEZE_CONTEXT),

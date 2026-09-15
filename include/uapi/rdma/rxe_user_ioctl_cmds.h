@@ -7,14 +7,8 @@
  * and never collide with another provider's ids.
  *
  * RXE_IB_OBJECT_MIGRATE carries the rxe arm of the CRIU dump-side
- * choreography. Its methods run on a per-process uverbs fd. Method id +0
- * is FREEZE_DATAPATH; QUERY_QP is +1, QUERY_CQ is +2 and FREEZE_CONTEXT
- * is +3. RESUME_VHCA is +4.
- *
- *   FREEZE_DATAPATH  non-destructively park (freeze=1) or unpark
- *             (freeze=0) a QP's requester/responder tasks so the dumper
- *             can take a consistent PSN/cursor snapshot. Keyed by QP
- *             handle; the QP keeps its IBTA state (typically RTS).
+ * choreography. Its methods run on a per-process uverbs fd. QUERY_QP is +1,
+ * QUERY_CQ is +2, FREEZE_CONTEXT is +3, and RESUME_VHCA is +4.
  *
  *   FREEZE_CONTEXT  ucontext-scoped freeze-all: one call parks (freeze=1)
  *             or unparks (freeze=0) every user QP owned by the calling
@@ -75,7 +69,6 @@ enum rxe_ib_objects {
 
 enum rxe_ib_migrate_methods {
 	/* Keep method IDs append-only. */
-	RXE_IB_METHOD_FREEZE_DATAPATH = (1U << UVERBS_ID_NS_SHIFT),
 	RXE_IB_METHOD_QUERY_QP = (1U << UVERBS_ID_NS_SHIFT) + 1,
 	RXE_IB_METHOD_QUERY_CQ = (1U << UVERBS_ID_NS_SHIFT) + 2,
 	RXE_IB_METHOD_FREEZE_CONTEXT = (1U << UVERBS_ID_NS_SHIFT) + 3,
@@ -111,11 +104,6 @@ enum rxe_ib_load_vhca_attrs {
 	RXE_IB_ATTR_LOAD_VHCA_HANDLE = (1U << UVERBS_ID_NS_SHIFT),
 };
 
-enum rxe_ib_freeze_datapath_attrs {
-	RXE_IB_ATTR_FREEZE_DATAPATH_QP_HANDLE = (1U << UVERBS_ID_NS_SHIFT),
-	RXE_IB_ATTR_FREEZE_DATAPATH_FREEZE,
-};
-
 /*
  * FREEZE_CONTEXT is the ucontext-scoped freeze-all: a single call that
  * pauses (or resumes) every user QP owned by the calling uverbs fd, so
@@ -124,9 +112,8 @@ enum rxe_ib_freeze_datapath_attrs {
  * resolved/dumped. It takes no QP handle -- the caller is identified by
  * ib_uverbs_get_ucontext() and the QP set is enumerated from rxe's own
  * QP pool filtered by owning ucontext (a driver cannot reach the
- * core-internal ufile object walk). Idempotent and order-independent vs
- * FREEZE_DATAPATH (both drive the same per-QP rxe_qp_pause/resume).
- * @FREEZE selects pause (1) / resume (0).
+ * core-internal ufile object walk). The operation is idempotent.
+ * @FREEZE selects pause (1) or resume (0).
  */
 enum rxe_ib_freeze_context_attrs {
 	RXE_IB_ATTR_FREEZE_CONTEXT_FREEZE = (1U << UVERBS_ID_NS_SHIFT),
