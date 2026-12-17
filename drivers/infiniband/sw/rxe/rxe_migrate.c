@@ -23,6 +23,57 @@
 #define UVERBS_MODULE_NAME rdma_rxe
 #include <rdma/uverbs_named_ioctl.h>
 
+#define RXE_VHCA_MAX_IMAGE_LENGTH	SZ_1G
+
+enum rxe_vhca_stream_mode {
+	RXE_VHCA_STREAM_SAVE,
+	RXE_VHCA_STREAM_LOAD,
+};
+
+struct rxe_vhca_stream {
+	struct ib_uobject uobject;
+	struct mutex lock; /* protects stream state and contents */
+	struct rxe_dev *rxe;
+	void *data;
+	size_t length;
+	size_t written;
+	enum rxe_vhca_stream_mode mode;
+	bool committed;
+};
+
+static int rxe_snapshot_receive(struct rxe_vhca_recv *recv, struct rxe_qp *qp)
+{
+	const struct rxe_recv_wqe *wqe = qp->resp.wqe;
+	unsigned int i;
+
+	if (!(rxe_resp_mid_message(qp->resp.opcode) & RXE_SEND_MASK))
+		return 0;
+	if (!wqe || wqe->dma.num_sge > ARRAY_SIZE(recv->sge))
+		return -EAGAIN;
+
+	recv->wr_id = cpu_to_le64(wqe->wr_id);
+	recv->length = cpu_to_le32(wqe->dma.length);
+	recv->resid = cpu_to_le32(wqe->dma.resid);
+	recv->cur_sge = cpu_to_le32(wqe->dma.cur_sge);
+	recv->num_sge = cpu_to_le32(wqe->dma.num_sge);
+	recv->sge_offset = cpu_to_le32(wqe->dma.sge_offset);
+	for (i = 0; i < wqe->dma.num_sge; i++) {
+		recv->sge[i].addr = cpu_to_le64(wqe->dma.sge[i].addr);
+		recv->sge[i].length = cpu_to_le32(wqe->dma.sge[i].length);
+		recv->sge[i].lkey = cpu_to_le32(wqe->dma.sge[i].lkey);
+	}
+	return 0;
+}
+
+static void rxe_snapshot_queue(struct rxe_vhca_queue *desc, const struct rxe_queue *q)
+{
+	desc->offset = cpu_to_le64(q->ip->info.offset);
+	desc->index_mask = cpu_to_le32(q->index_mask);
+	desc->elem_size = cpu_to_le32(q->elem_size);
+	desc->log2_elem_size = cpu_to_le32(q->log2_elem_size);
+	desc->map_size = cpu_to_le32(q->ip->info.size);
+}
+
 static void rxe_snapshot_qp(struct rxe_qp *qp,
 			    struct rxe_restore_qp_req *state)
 {
@@ -68,6 +119,587 @@ static void rxe_snapshot_qp(struct rxe_qp *qp,
 	if (qp->resp.resources && qp->attr.max_dest_rd_atomic)
 		state->res_image_bytes = qp->attr.max_dest_rd_atomic *
 					 sizeof(struct resp_res);
+}
+
+static int rxe_vhca_build_context_image(struct rxe_dev *rxe, void **data, size_t *length)
+{
+	struct rxe_vhca_context_header context = {};
+	struct rxe_vhca_writer writer;
+	struct rxe_pool_elem *elem;
+	unsigned long index = 0;
+	size_t image_length;
+	size_t cq_image_length;
+	size_t qp_image_length = 0;
+	u32 context_count = 0;
+	u32 cq_count = 0;
+	void *image;
+	int err;
+
+	mutex_lock(&rxe->vhca_lock);
+	if (!rxe->vhca_source_suspended) {
+		err = -EAGAIN;
+		goto out_unlock;
+	}
+	rcu_read_lock();
+	for (elem = xa_find(&rxe->uc_pool.xa, &index, ULONG_MAX, XA_PRESENT);
+	     elem;
+	     elem = xa_find_after(&rxe->uc_pool.xa, &index, ULONG_MAX,
+				  XA_PRESENT)) {
+		struct rxe_ucontext *uc = elem->obj;
+
+		if (!uc->migration_registered) {
+			err = -EINVAL;
+			goto out_rcu;
+		}
+		{
+			struct rxe_pool_elem *cq_elem;
+			unsigned long cq_index = 0;
+
+			for (cq_elem = xa_find(&rxe->cq_pool.xa, &cq_index,
+					       ULONG_MAX, XA_PRESENT);
+			     cq_elem;
+			     cq_elem = xa_find_after(&rxe->cq_pool.xa, &cq_index,
+						     ULONG_MAX, XA_PRESENT)) {
+				struct rxe_cq *cq = cq_elem->obj;
+
+				if (ib_cq_ucontext(&cq->ibcq) != &uc->ibuc)
+					continue;
+				if (!cq->migration_captured) {
+					err = -EINVAL;
+					goto out_rcu;
+				}
+				cq_count++;
+			}
+		}
+		{
+			struct rxe_pool_elem *qp_elem;
+			unsigned long qp_index = 0;
+
+			for (qp_elem = xa_find(&rxe->qp_pool.xa, &qp_index,
+					       ULONG_MAX, XA_PRESENT);
+			     qp_elem;
+			     qp_elem = xa_find_after(&rxe->qp_pool.xa, &qp_index,
+						     ULONG_MAX, XA_PRESENT)) {
+				struct rxe_qp *qp = qp_elem->obj;
+				size_t resource_length;
+				size_t qp_length;
+
+				if (ib_qp_ucontext(&qp->ibqp) != &uc->ibuc)
+					continue;
+				if (!qp->migration_captured) {
+					err = -EINVAL;
+					goto out_rcu;
+				}
+				resource_length = sizeof(struct rxe_vhca_record_header) +
+						  sizeof(struct rxe_vhca_resp_resource);
+				if (check_mul_overflow((size_t)qp->attr.max_dest_rd_atomic,
+						       resource_length, &qp_length) ||
+				    check_add_overflow(qp_length,
+						       sizeof(struct rxe_vhca_record_header) +
+						       sizeof(struct rxe_vhca_qp),
+						       &qp_length) ||
+				    check_add_overflow(qp_image_length, qp_length,
+						       &qp_image_length)) {
+					err = -EOVERFLOW;
+					goto out_rcu;
+				}
+			}
+		}
+		context_count++;
+	}
+	rcu_read_unlock();
+
+	if (!context_count) {
+		err = -ENODATA;
+		goto out_unlock;
+	}
+	if (check_mul_overflow((size_t)cq_count,
+			       sizeof(struct rxe_vhca_record_header) +
+			       sizeof(struct rxe_vhca_cq),
+			       &cq_image_length) ||
+	    check_mul_overflow((size_t)context_count,
+			       sizeof(struct rxe_vhca_record_header) +
+			       sizeof(context), &image_length) ||
+	    check_add_overflow(image_length,
+			       sizeof(struct rxe_vhca_image_header),
+			       &image_length) ||
+	    check_add_overflow(image_length, cq_image_length, &image_length) ||
+	    check_add_overflow(image_length, qp_image_length, &image_length)) {
+		err = -EOVERFLOW;
+		goto out_unlock;
+	}
+
+	image = kvmalloc(image_length, GFP_KERNEL);
+	if (!image) {
+		err = -ENOMEM;
+		goto out_unlock;
+	}
+	err = rxe_vhca_writer_init(&writer, image, image_length);
+	if (err)
+		goto out_free;
+
+	index = 0;
+	rcu_read_lock();
+	for (elem = xa_find(&rxe->uc_pool.xa, &index, ULONG_MAX, XA_PRESENT);
+	     elem;
+	     elem = xa_find_after(&rxe->uc_pool.xa, &index, ULONG_MAX,
+				  XA_PRESENT)) {
+		struct rxe_ucontext *uc = elem->obj;
+		struct rxe_pool_elem *cq_elem;
+		unsigned long cq_index = 0;
+		u32 uc_cq_count = 0;
+		struct rxe_pool_elem *qp_elem;
+		unsigned long qp_index = 0;
+		u32 uc_qp_count = 0;
+
+		for (cq_elem = xa_find(&rxe->cq_pool.xa, &cq_index, ULONG_MAX,
+				       XA_PRESENT);
+		     cq_elem;
+		     cq_elem = xa_find_after(&rxe->cq_pool.xa, &cq_index,
+					     ULONG_MAX, XA_PRESENT)) {
+			struct rxe_cq *cq = cq_elem->obj;
+
+			if (ib_cq_ucontext(&cq->ibcq) == &uc->ibuc &&
+			    cq->migration_captured)
+				uc_cq_count++;
+		}
+		for (qp_elem = xa_find(&rxe->qp_pool.xa, &qp_index, ULONG_MAX,
+				       XA_PRESENT);
+		     qp_elem;
+		     qp_elem = xa_find_after(&rxe->qp_pool.xa, &qp_index,
+					     ULONG_MAX, XA_PRESENT)) {
+			struct rxe_qp *qp = qp_elem->obj;
+
+			if (ib_qp_ucontext(&qp->ibqp) == &uc->ibuc &&
+			    qp->migration_captured)
+				uc_qp_count++;
+		}
+
+		context.ufile_id = cpu_to_le32(uc->migration_ufile_id);
+		context.cq_count = cpu_to_le32(uc_cq_count);
+		context.qp_count = cpu_to_le32(uc_qp_count);
+		err = rxe_vhca_write_record(&writer, RXE_VHCA_RECORD_CONTEXT, 0,
+					    &context, sizeof(context));
+		if (err)
+			goto out_free_rcu;
+
+		cq_index = 0;
+		for (cq_elem = xa_find(&rxe->cq_pool.xa, &cq_index, ULONG_MAX,
+				       XA_PRESENT);
+		     cq_elem;
+		     cq_elem = xa_find_after(&rxe->cq_pool.xa, &cq_index,
+					     ULONG_MAX, XA_PRESENT)) {
+			struct rxe_vhca_cq image_cq = {};
+			struct rxe_cq *cq = cq_elem->obj;
+
+			if (ib_cq_ucontext(&cq->ibcq) != &uc->ibuc ||
+			    !cq->migration_captured)
+				continue;
+			image_cq.uobject_handle =
+				cpu_to_le32(cq->migration_uobject_handle);
+			spin_lock_irq(&cq->cq_lock);
+			rxe_snapshot_queue(&image_cq.queue, cq->queue);
+			image_cq.notify = cpu_to_le32(cq->notify);
+			spin_unlock_irq(&cq->cq_lock);
+			err = rxe_vhca_write_record(&writer, RXE_VHCA_RECORD_CQ,
+						    0, &image_cq,
+						    sizeof(image_cq));
+			if (err)
+				goto out_free_rcu;
+		}
+
+		qp_index = 0;
+		for (qp_elem = xa_find(&rxe->qp_pool.xa, &qp_index, ULONG_MAX,
+				       XA_PRESENT);
+		     qp_elem;
+		     qp_elem = xa_find_after(&rxe->qp_pool.xa, &qp_index,
+					     ULONG_MAX, XA_PRESENT)) {
+			struct rxe_vhca_qp image_qp = {};
+			struct rxe_qp *qp = qp_elem->obj;
+			u32 i;
+
+			if (ib_qp_ucontext(&qp->ibqp) != &uc->ibuc ||
+			    !qp->migration_captured)
+				continue;
+			image_qp.header.uobject_handle =
+				cpu_to_le32(qp->migration_uobject_handle);
+			image_qp.header.resp_resource_count =
+				cpu_to_le32(qp->attr.max_dest_rd_atomic);
+			err = rxe_snapshot_receive(&image_qp.recv, qp);
+			if (err)
+				goto out_free_rcu;
+			rxe_snapshot_queue(&image_qp.header.sq, qp->sq.queue);
+			if (!qp->srq)
+				rxe_snapshot_queue(&image_qp.header.rq, qp->rq.queue);
+			rxe_snapshot_qp(qp, &qp->migration_state);
+			err = rxe_vhca_encode_qp_state(&image_qp.state,
+						       &qp->migration_state);
+			if (err)
+				goto out_free_rcu;
+			image_qp.state.resp_va = cpu_to_le64(qp->resp.va);
+			image_qp.state.resp_offset = cpu_to_le64(qp->resp.offset);
+			image_qp.state.resp_resid = cpu_to_le32(qp->resp.resid);
+			image_qp.state.resp_rkey = cpu_to_le32(qp->resp.rkey);
+			image_qp.state.resp_length = cpu_to_le32(qp->resp.length);
+			if (timer_pending(&qp->retrans_timer)) {
+				unsigned long remaining = 0;
+
+				if (time_after(qp->retrans_timer.expires, jiffies))
+					remaining = qp->retrans_timer.expires - jiffies;
+				image_qp.state.retrans_pending = 1;
+				image_qp.state.retrans_remaining_ns =
+					cpu_to_le64(jiffies_to_nsecs(remaining));
+			}
+			if (timer_pending(&qp->rnr_nak_timer)) {
+				unsigned long remaining = 0;
+
+				if (time_after(qp->rnr_nak_timer.expires, jiffies))
+					remaining = qp->rnr_nak_timer.expires - jiffies;
+				image_qp.state.rnr_pending = 1;
+				image_qp.state.rnr_remaining_ns =
+					cpu_to_le64(jiffies_to_nsecs(remaining));
+			}
+			err = rxe_vhca_write_record(&writer, RXE_VHCA_RECORD_QP, 0,
+						    &image_qp,
+						    sizeof(image_qp));
+			if (err)
+				goto out_free_rcu;
+			for (i = 0; i < qp->attr.max_dest_rd_atomic; i++) {
+				struct rxe_vhca_resp_resource resource;
+				struct resp_res *resp_resource;
+				u32 type = RXE_VHCA_RECORD_RESP_RESOURCE;
+
+				resp_resource = &qp->resp.resources[i];
+				err = rxe_vhca_encode_resp_resource(&resource, i, resp_resource);
+				if (err)
+					goto out_free_rcu;
+				err = rxe_vhca_write_record(&writer, type, 0, &resource,
+							    sizeof(resource));
+				if (err)
+					goto out_free_rcu;
+			}
+		}
+	}
+	rcu_read_unlock();
+
+	*data = image;
+	*length = writer.length;
+	mutex_unlock(&rxe->vhca_lock);
+	return 0;
+
+out_free_rcu:
+	rcu_read_unlock();
+out_free:
+	kvfree(image);
+out_unlock:
+	mutex_unlock(&rxe->vhca_lock);
+	return err;
+out_rcu:
+	rcu_read_unlock();
+	goto out_unlock;
+}
+
+static ssize_t rxe_vhca_stream_read(struct file *file, char __user *buffer,
+				    size_t length, loff_t *offset)
+{
+	struct ib_uobject *uobject = file->private_data;
+	struct rxe_vhca_stream *stream;
+
+	if (!uobject)
+		return -EBADF;
+
+	stream = container_of(uobject, struct rxe_vhca_stream, uobject);
+	if (stream->mode != RXE_VHCA_STREAM_SAVE)
+		return -EBADF;
+
+	return simple_read_from_buffer(buffer, length, offset, stream->data,
+				       stream->length);
+}
+
+static ssize_t rxe_vhca_stream_write(struct file *file,
+				     const char __user *buffer, size_t length,
+				     loff_t *offset)
+{
+	struct ib_uobject *uobject = file->private_data;
+	struct rxe_vhca_stream *stream;
+	ssize_t ret;
+
+	if (!uobject)
+		return -EBADF;
+
+	stream = container_of(uobject, struct rxe_vhca_stream, uobject);
+	if (stream->mode != RXE_VHCA_STREAM_LOAD)
+		return -EBADF;
+
+	mutex_lock(&stream->lock);
+	if (stream->committed) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (*offset != stream->written) {
+		ret = -ESPIPE;
+		goto out;
+	}
+	if (length > stream->length - stream->written) {
+		ret = -EFBIG;
+		goto out;
+	}
+	if (copy_from_user((u8 *)stream->data + stream->written, buffer,
+			   length)) {
+		ret = -EFAULT;
+		goto out;
+	}
+
+	stream->written += length;
+	*offset += length;
+	ret = length;
+out:
+	mutex_unlock(&stream->lock);
+	return ret;
+}
+
+static const struct file_operations rxe_vhca_stream_fops = {
+	.owner = THIS_MODULE,
+	.read = rxe_vhca_stream_read,
+	.write = rxe_vhca_stream_write,
+	.llseek = noop_llseek,
+	.release = uverbs_uobject_fd_release,
+};
+
+static void rxe_vhca_stream_destroy(struct ib_uobject *uobject,
+				    enum rdma_remove_reason why)
+{
+	struct rxe_vhca_stream *stream =
+		container_of(uobject, struct rxe_vhca_stream, uobject);
+
+	kvfree(stream->data);
+	mutex_destroy(&stream->lock);
+}
+
+static int
+UVERBS_HANDLER(RXE_IB_METHOD_CREATE_SAVE_FD)(struct uverbs_attr_bundle *attrs)
+{
+	struct ib_uobject *uobject;
+	struct rxe_vhca_stream *stream;
+	struct ib_device *ibdev;
+	const u16 handle_attr = RXE_IB_ATTR_CREATE_SAVE_FD_HANDLE;
+	int err;
+
+	ibdev = uverbs_attr_get_ibdev(attrs);
+	if (!ibdev)
+		return -ENODEV;
+
+	uobject = uverbs_attr_get_uobject(attrs, handle_attr);
+	stream = container_of(uobject, struct rxe_vhca_stream, uobject);
+	err = rxe_vhca_build_context_image(to_rdev(ibdev), &stream->data,
+					   &stream->length);
+	if (err)
+		return err;
+
+	mutex_init(&stream->lock);
+	stream->rxe = to_rdev(ibdev);
+	stream->mode = RXE_VHCA_STREAM_SAVE;
+	uverbs_finalize_uobj_create(attrs, RXE_IB_ATTR_CREATE_SAVE_FD_HANDLE);
+
+	return 0;
+}
+
+static int
+UVERBS_HANDLER(RXE_IB_METHOD_REGISTER_CONTEXT)(struct uverbs_attr_bundle *attrs)
+{
+	struct ib_ucontext *ucontext = ib_uverbs_get_ucontext(attrs);
+	struct rxe_ucontext *uc;
+	struct rxe_pool_elem *elem;
+	unsigned long index = 0;
+	struct rxe_dev *rxe;
+	u32 ufile_id;
+	int err;
+
+	if (IS_ERR(ucontext))
+		return PTR_ERR(ucontext);
+	err = uverbs_copy_from(&ufile_id, attrs,
+			       RXE_IB_ATTR_REGISTER_CONTEXT_UFILE_ID);
+	if (err)
+		return err;
+	if (!ufile_id)
+		return -EINVAL;
+
+	uc = to_ruc(ucontext);
+	if (uc->restore_mode)
+		return -EINVAL;
+	rxe = to_rdev(ucontext->device);
+	mutex_lock(&rxe->vhca_lock);
+	rcu_read_lock();
+	for (elem = xa_find(&rxe->uc_pool.xa, &index, ULONG_MAX, XA_PRESENT);
+	     elem;
+	     elem = xa_find_after(&rxe->uc_pool.xa, &index, ULONG_MAX,
+				  XA_PRESENT)) {
+		struct rxe_ucontext *other = elem->obj;
+
+		if (other != uc && other->migration_registered &&
+		    other->migration_ufile_id == ufile_id) {
+			err = -EEXIST;
+			goto out_rcu;
+		}
+	}
+	rcu_read_unlock();
+	if (uc->migration_registered && uc->migration_ufile_id != ufile_id) {
+		err = -EALREADY;
+	} else {
+		uc->migration_ufile_id = ufile_id;
+		uc->migration_registered = true;
+		err = 0;
+	}
+	mutex_unlock(&rxe->vhca_lock);
+
+	return err;
+out_rcu:
+	rcu_read_unlock();
+	mutex_unlock(&rxe->vhca_lock);
+	return err;
+}
+
+static int
+UVERBS_HANDLER(RXE_IB_METHOD_CREATE_LOAD_FD)(struct uverbs_attr_bundle *attrs)
+{
+	struct ib_uobject *uobject;
+	struct rxe_vhca_stream *stream;
+	struct ib_device *ibdev;
+	const u16 handle_attr = RXE_IB_ATTR_CREATE_LOAD_FD_HANDLE;
+	u64 length;
+	int err;
+
+	err = uverbs_copy_from(&length, attrs,
+			       RXE_IB_ATTR_CREATE_LOAD_FD_LENGTH);
+	if (err)
+		return err == -EINVAL ? -EMSGSIZE : err;
+	if (length < sizeof(struct rxe_vhca_image_header))
+		return -ENODATA;
+	if (length > RXE_VHCA_MAX_IMAGE_LENGTH)
+		return -E2BIG;
+	if (length > SIZE_MAX)
+		return -EOVERFLOW;
+
+	ibdev = uverbs_attr_get_ibdev(attrs);
+	if (!ibdev)
+		return -ENODEV;
+
+	uobject = uverbs_attr_get_uobject(attrs, handle_attr);
+	stream = container_of(uobject, struct rxe_vhca_stream, uobject);
+	stream->data = kvzalloc(length, GFP_KERNEL);
+	if (!stream->data)
+		return -ENOMEM;
+
+	mutex_init(&stream->lock);
+	stream->rxe = to_rdev(ibdev);
+	stream->length = length;
+	stream->mode = RXE_VHCA_STREAM_LOAD;
+	uverbs_finalize_uobj_create(attrs, RXE_IB_ATTR_CREATE_LOAD_FD_HANDLE);
+
+	return 0;
+}
+
+static int rxe_vhca_bind_preloaded_contexts(struct rxe_dev *rxe)
+{
+	struct rxe_pool_elem *elem;
+	unsigned long index = 0;
+	int err = 0;
+
+	rcu_read_lock();
+	for (elem = xa_find(&rxe->uc_pool.xa, &index, ULONG_MAX, XA_PRESENT);
+	     elem;
+	     elem = xa_find_after(&rxe->uc_pool.xa, &index, ULONG_MAX,
+				  XA_PRESENT)) {
+		struct rxe_ucontext *uc = elem->obj;
+
+		if (!uc->restore_mode) {
+			err = -EBUSY;
+			break;
+		}
+		err = rxe_vhca_bind_context(rxe, uc);
+		if (err)
+			break;
+		uc->restore_bound = true;
+	}
+	if (err) {
+		index = 0;
+		for (elem = xa_find(&rxe->uc_pool.xa, &index, ULONG_MAX,
+				    XA_PRESENT);
+		     elem;
+		     elem = xa_find_after(&rxe->uc_pool.xa, &index, ULONG_MAX,
+					  XA_PRESENT)) {
+			struct rxe_ucontext *uc = elem->obj;
+
+			if (!uc->restore_bound)
+				continue;
+			uc->restore_bound = false;
+		}
+	}
+	rcu_read_unlock();
+
+	return err;
+}
+
+static int
+UVERBS_HANDLER(RXE_IB_METHOD_LOAD_VHCA)(struct uverbs_attr_bundle *attrs)
+{
+	const u16 handle_attr = RXE_IB_ATTR_LOAD_VHCA_HANDLE;
+	struct rxe_vhca_stream *stream;
+	struct ib_uobject *uobject;
+	struct ib_device *ibdev;
+	struct rxe_dev *rxe;
+	int err;
+
+	ibdev = uverbs_attr_get_ibdev(attrs);
+	if (!ibdev)
+		return -ENODEV;
+	rxe = to_rdev(ibdev);
+	uobject = uverbs_attr_get_uobject(attrs, handle_attr);
+	stream = container_of(uobject, struct rxe_vhca_stream, uobject);
+
+	mutex_lock(&stream->lock);
+	if (stream->mode != RXE_VHCA_STREAM_LOAD || stream->rxe != rxe) {
+		err = -EXDEV;
+		goto out_stream;
+	}
+	if (stream->committed) {
+		err = -EALREADY;
+		goto out_stream;
+	}
+	if (stream->written != stream->length) {
+		err = -ENODATA;
+		goto out_stream;
+	}
+
+	err = rxe_vhca_validate_contexts(stream->data, stream->length);
+	if (err)
+		goto out_stream;
+
+	mutex_lock(&rxe->vhca_lock);
+	if (rxe->vhca_image) {
+		err = -EBUSY;
+		goto out_vhca;
+	}
+
+	rxe->vhca_image = stream->data;
+	rxe->vhca_image_length = stream->length;
+	err = rxe_vhca_index_contexts(rxe);
+	if (!err)
+		err = rxe_vhca_bind_preloaded_contexts(rxe);
+	if (err) {
+		rxe_vhca_clear_contexts(rxe);
+		rxe->vhca_image = NULL;
+		rxe->vhca_image_length = 0;
+		goto out_vhca;
+	}
+	stream->data = NULL;
+	stream->committed = true;
+	err = 0;
+out_vhca:
+	mutex_unlock(&rxe->vhca_lock);
+out_stream:
+	mutex_unlock(&stream->lock);
+	return err;
 }
 
 /*
@@ -334,6 +966,27 @@ DECLARE_UVERBS_NAMED_METHOD(RXE_IB_METHOD_SUSPEND_VHCA,
 					       UVERBS_ATTR_TYPE(u8),
 					       UA_MANDATORY));
 
+DECLARE_UVERBS_NAMED_METHOD(RXE_IB_METHOD_REGISTER_CONTEXT,
+			    UVERBS_ATTR_PTR_IN(RXE_IB_ATTR_REGISTER_CONTEXT_UFILE_ID,
+					       UVERBS_ATTR_TYPE(u32), UA_MANDATORY));
+
+DECLARE_UVERBS_NAMED_METHOD(RXE_IB_METHOD_CREATE_SAVE_FD,
+			    UVERBS_ATTR_FD(RXE_IB_ATTR_CREATE_SAVE_FD_HANDLE,
+					   RXE_IB_OBJECT_VHCA_STREAM,
+					   UVERBS_ACCESS_NEW, UA_MANDATORY));
+
+DECLARE_UVERBS_NAMED_METHOD(RXE_IB_METHOD_CREATE_LOAD_FD,
+			    UVERBS_ATTR_FD(RXE_IB_ATTR_CREATE_LOAD_FD_HANDLE,
+					   RXE_IB_OBJECT_VHCA_STREAM,
+					   UVERBS_ACCESS_NEW, UA_MANDATORY),
+			    UVERBS_ATTR_PTR_IN(RXE_IB_ATTR_CREATE_LOAD_FD_LENGTH,
+					       UVERBS_ATTR_TYPE(u64), UA_MANDATORY));
+
+DECLARE_UVERBS_NAMED_METHOD(RXE_IB_METHOD_LOAD_VHCA,
+			    UVERBS_ATTR_FD(RXE_IB_ATTR_LOAD_VHCA_HANDLE,
+					   RXE_IB_OBJECT_VHCA_STREAM,
+					   UVERBS_ACCESS_READ, UA_MANDATORY));
+
 DECLARE_UVERBS_NAMED_METHOD(
 	RXE_IB_METHOD_QUERY_QP,
 	UVERBS_ATTR_IDR(RXE_IB_ATTR_QUERY_QP_HANDLE,
@@ -384,12 +1037,23 @@ DECLARE_UVERBS_NAMED_METHOD(
 
 DECLARE_UVERBS_GLOBAL_METHODS(
 	RXE_IB_OBJECT_MIGRATE,
-	&UVERBS_METHOD(RXE_IB_METHOD_SUSPEND_VHCA),
 	&UVERBS_METHOD(RXE_IB_METHOD_QUERY_QP),
 	&UVERBS_METHOD(RXE_IB_METHOD_QUERY_CQ),
-	&UVERBS_METHOD(RXE_IB_METHOD_QUERY_SRQ));
+	&UVERBS_METHOD(RXE_IB_METHOD_QUERY_SRQ),
+	&UVERBS_METHOD(RXE_IB_METHOD_REGISTER_CONTEXT),
+	&UVERBS_METHOD(RXE_IB_METHOD_SUSPEND_VHCA));
+
+DECLARE_UVERBS_NAMED_OBJECT(RXE_IB_OBJECT_VHCA_STREAM,
+			    UVERBS_TYPE_ALLOC_FD(sizeof(struct rxe_vhca_stream),
+						 rxe_vhca_stream_destroy,
+						 &rxe_vhca_stream_fops,
+						 "[rxe-vhca]", O_RDWR),
+			    &UVERBS_METHOD(RXE_IB_METHOD_CREATE_SAVE_FD),
+			    &UVERBS_METHOD(RXE_IB_METHOD_CREATE_LOAD_FD),
+			    &UVERBS_METHOD(RXE_IB_METHOD_LOAD_VHCA));
 
 const struct uapi_definition rxe_migrate_defs[] = {
 	UAPI_DEF_CHAIN_OBJ_TREE_NAMED(RXE_IB_OBJECT_MIGRATE),
+	UAPI_DEF_CHAIN_OBJ_TREE_NAMED(RXE_IB_OBJECT_VHCA_STREAM),
 	{},
 };
