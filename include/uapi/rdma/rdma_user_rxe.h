@@ -231,24 +231,10 @@ struct rxe_resize_cq_resp {
  * rxe_create_cq_resp::mi.offset returned via UHW_OUT equals
  * @vm_pgoff.
  *
- * In-flight CQ ring round-trip (mirrors rxe_restore_qp_req + SQ image).
- * A CQ ring is a shared cdev-file VMA that CRIU does not snapshot, so the
- * unreaped CQEs and the producer/consumer cursors present at checkpoint
- * are otherwise lost (post-restore ibv_poll_cq returns nothing and a
- * polling client live-locks). The dumper sources these from QUERY_CQ and
- * replays them here:
- *   @producer / @consumer  the source ring cursors. The user CQ ring is
- *       QUEUE_TYPE_TO_CLIENT, so the producer is kernel-owned (q->index,
- *       mirrored to buf->producer_index) and the consumer is client-owned
- *       (buf->consumer_index) -- the opposite ownership to the SQ/RQ. The
- *       destination seeds them via rxe_cq_seed_ring() (NOT rxe_qp_seed_ring,
- *       which seeds q->index from the consumer and would make the next
- *       rxe_cq_post clobber slot 0).
- *   @cqe_image_bytes  byte length of the in-flight [consumer, producer)
- *       CQE image appended to the UHW_IN tail after this fixed struct,
- *       exactly like rxe_restore_qp_req + SQ image. Zero => empty-CQ fast
- *       path (no blit). The destination validates it against the
- *       freshly-created ring geometry (-EINVAL on mismatch).
+ * CRIU restores CQ contents and cursors through the mapped queue pages.
+ * @producer, @consumer, and @cqe_image_bytes are retained for source
+ * compatibility and must be zero. RESUME_VHCA validates the restored
+ * queue header and imports the kernel-owned producer index.
  *
  * Size note: must stay strictly larger than sizeof(__u64) (== 8B).
  * The uverbs ioctl bundle treats UHW_IN attrs with len <= 8 as
@@ -257,14 +243,15 @@ struct rxe_resize_cq_resp {
  * happened to put in struct ib_uverbs_attr::data (a pointer to
  * this struct, in the natural calling convention). The struct is
  * sized > 8 so the dispatcher takes the pointer path and
- * copy_from_user reads the real userspace buffer. @reserved must be
- * 0 and backs forward-compat fields.
+ * copy_from_user reads the real userspace buffer. The image supplies
+ * the arm state. A supplied @vm_pgoff must match the saved offset.
  */
 struct rxe_restore_cq_req {
 	__aligned_u64 vm_pgoff;
 	__u32 producer;
 	__u32 consumer;
 	__u32 cqe_image_bytes;
+	__u32 notify;
 	__u32 reserved;
 };
 
@@ -274,22 +261,18 @@ struct rxe_restore_cq_req {
  * The dump-side counterpart to struct rxe_restore_cq_req: @vm_pgoff is
  * the CQ ring's mmap byte offset (cq->queue->ip->info.offset) that the
  * dumper replays into RESTORE_CQ, and @cqe is the user-visible entry
- * count. @producer / @consumer are the live ring cursors
- * (QUEUE_TYPE_TO_CLIENT: producer == q->index, consumer ==
- * buf->consumer_index), replayed into rxe_restore_cq_req so the restored
- * ring's unreaped completions are visible to ibv_poll_cq.
- * @cqe_image_bytes is the byte length of the in-flight [consumer,
- * producer) CQE image emitted in the optional
- * RXE_IB_ATTR_QUERY_CQ_RESP_CQE_IMAGE attr (0 for a drained CQ).
- * @reserved must be 0 and is available for future fields.
+ * count. @queue_size is the complete mapped allocation length. @notify
+ * contains the CQ arm state. Queue contents and cursors are read from the
+ * mapping by CRIU and synchronized with RESUME_VHCA.
  */
 struct rxe_query_cq_resp {
 	__aligned_u64 vm_pgoff;
 	__u32 cqe;
 	__u32 producer;
 	__u32 consumer;
-	__u32 cqe_image_bytes;
-	__u32 reserved[2];
+	__u32 queue_size;
+	__u32 notify;
+	__u32 reserved;
 };
 
 struct rxe_create_qp_resp {

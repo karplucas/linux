@@ -1413,78 +1413,7 @@ err_out:
 	return err;
 }
 
-/*
- * CRIU-restore variant of rxe_create_cq. The generic
- * UVERBS_METHOD_RESTORE_CQ dispatcher has already gated on
- * ucontext_is_restore_mode(), reserved @target_handle in the ufile
- * idr via rdma_alloc_begin_uobject_at_handle(), and rejected any
- * comp_channel reference (v0 has no RESTORE_COMP_CHANNEL).
- *
- * rxe has no wire-spec cqn whose value must be preserved across
- * restore: a CQ is purely a poll target on this device, with no
- * RDMA-protocol identity (cf. rxe MRs, whose lkey/rkey ARE wire
- * visible -- see rxe_restore_mr's index-honouring contract). The
- * rxe_pool elem index is internal restrack metadata only, so we
- * deliberately ignore @target_handle here for hw-id purposes and
- * behave identically to rxe_create_cq: cyclic pool slot allocation
- * + queue init.
- *
- * @udata->outbuf carries struct rxe_create_cq_resp for mminfo
- * publication (same as rxe_create_cq). @udata->inbuf optionally
- * carries struct rxe_restore_cq_req: when present and req.vm_pgoff
- * is non-zero, rxe binds the new CQ's mmap region at that exact
- * source-side vm_pgoff so userspace (CRIU's pie restorer) can
- * mmap() the dumped-VMA-pgoff against this restored CQ. This is
- * the kernel half of the "honor source identity or fail" contract
- * (mirrors RESTORE_PD's pdn handling); rxe rejects -EEXIST if a
- * sibling pending mmap has already claimed the offset. When the
- * UHW_IN attr is absent, we fall back to the monotonic counter --
- * legal for CRIU plugins that don't (yet) plumb pgoff replay, and
- * for unit-test probes that round-trip through the kernel without
- * a userspace mmap step.
- *
- * @attr carries the legacy ib_cq_init_attr triple; rxe rejects
- * non-zero attr->flags (no rxe-side support for IB_UVERBS_CQ_FLAGS_*)
- * the same as rxe_create_cq.
- */
-/*
- * CRIU in-flight CQ restore: scatter the captured in-flight CQE image (the
- * [consumer, producer) subspan QUERY_CQ emitted, in logical order) back
- * into the freshly-created ring, landing each entry at its source slot so
- * the resumed client's cached consumer index still points at the right
- * CQEs. A CQ has a single ring so there is one image. The image geometry
- * must match what rxe_cq_from_init just built (validated by
- * queue_inflight_restore against the cursors); a mismatch is rejected
- * rather than silently corrupting the ring. The caller seeds the cursors
- * (rxe_cq_seed_ring) once this returns -- the producer/consumer live in the
- * ring header, disjoint from buf->data, so order does not matter.
- */
-static int rxe_restore_cq_inflight(struct rxe_cq *cq,
-				   const struct rxe_restore_cq_req *req,
-				   struct ib_udata *udata)
-{
-	const size_t hdr = sizeof(*req);
-	void *buf;
-	int err;
-
-	if (udata->inlen != hdr + req->cqe_image_bytes)
-		return -EINVAL;
-
-	buf = kvmalloc(udata->inlen, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-
-	err = ib_copy_from_udata(buf, udata, udata->inlen);
-	if (err)
-		goto out;
-
-	err = queue_inflight_restore(cq->queue, req->producer, req->consumer,
-				     buf + hdr, req->cqe_image_bytes);
-out:
-	kvfree(buf);
-	return err;
-}
-
+/* The image owns the CQ offset. Older callers may also supply it in UHW. */
 static int rxe_restore_cq(struct ib_cq *ibcq, u32 target_handle,
 			  const struct ib_cq_init_attr *attr,
 			  struct ib_udata *udata)
@@ -1494,41 +1423,30 @@ static int rxe_restore_cq(struct ib_cq *ibcq, u32 target_handle,
 	struct rxe_cq *cq = to_rcq(ibcq);
 	struct rxe_create_cq_resp __user *uresp = NULL;
 	struct rxe_restore_cq_req req = {};
+	struct rxe_vhca_cq image_cq;
+	struct rxe_ucontext *uc;
+	struct ib_ucontext *ucontext;
 	u64 forced_vm_pgoff = 0;
 	int err, cleanup_err;
 
-	if (udata) {
-		if (udata->outlen < sizeof(*uresp)) {
-			err = -EINVAL;
-			rxe_dbg_dev(rxe, "malformed udata outbuf, err = %d\n", err);
-			goto err_out;
-		}
-		uresp = udata->outbuf;
+	ucontext = ib_cq_ucontext(ibcq);
+	if (!ucontext) {
+		err = -EINVAL;
+		goto err_out;
+	}
+	uc = to_ruc(ucontext);
+	if (READ_ONCE(to_ruc(ucontext)->restore_finalized)) {
+		err = -EBUSY;
+		rxe_dbg_dev(rxe, "restore context is already finalized\n");
+		goto err_out;
+	}
 
-		/*
-		 * UHW_IN is optional.
-		 *   inlen == 0      -- legacy / pgoff-agnostic restore;
-		 *                      forced_vm_pgoff stays 0.
-		 *   inlen >= 8B+1   -- userspace shipped a real
-		 *                      rxe_restore_cq_req (the struct is
-		 *                      sized strictly larger than __u64
-		 *                      to escape the inline-attr trap;
-		 *                      see the size note in
-		 *                      include/uapi/rdma/rdma_user_rxe.h).
-		 *                      Copy the prefix we understand
-		 *                      (sizeof(req) here, capped to
-		 *                      what userspace shipped) and
-		 *                      validate forward-compat reserved
-		 *                      bits are zero. Tolerate trailing
-		 *                      bytes silently for ABI evolution.
-		 *   0 < inlen <= 8B -- malformed: would land in the
-		 *                      inline-attr path and the kernel
-		 *                      would read attr->data verbatim
-		 *                      as the payload (almost certainly
-		 *                      a userspace pointer, never the
-		 *                      pgoff the caller meant). Reject
-		 *                      to surface the bug loudly.
-		 */
+	if (udata) {
+		if (udata->outlen && udata->outlen < sizeof(*uresp))
+			return -EINVAL;
+		if (udata->outlen)
+			uresp = udata->outbuf;
+
 		if (udata->inlen > sizeof(__u64)) {
 			size_t n = min_t(size_t, udata->inlen, sizeof(req));
 
@@ -1543,6 +1461,18 @@ static int rxe_restore_cq(struct ib_cq *ibcq, u32 target_handle,
 				err = -EINVAL;
 				rxe_dbg_dev(rxe,
 					    "restore cq req reserved must be 0\n");
+				goto err_out;
+			}
+			if (req.producer || req.consumer || req.cqe_image_bytes) {
+				err = -EOPNOTSUPP;
+				rxe_dbg_dev(rxe,
+					    "restore cq queue images are unsupported\n");
+				goto err_out;
+			}
+			if (req.notify & ~IB_CQ_SOLICITED_MASK) {
+				err = -EINVAL;
+				rxe_dbg_dev(rxe,
+					    "restore cq notify value is invalid\n");
 				goto err_out;
 			}
 			forced_vm_pgoff = req.vm_pgoff;
@@ -1564,6 +1494,20 @@ static int rxe_restore_cq(struct ib_cq *ibcq, u32 target_handle,
 	if (attr->cqe > rxe->attr.max_cqe)
 		return -EINVAL;
 
+	mutex_lock(&rxe->vhca_lock);
+	err = rxe_vhca_find_cq(rxe->vhca_image, rxe->vhca_image_length,
+			       uc->migration_ufile_id, target_handle,
+			       &image_cq);
+	mutex_unlock(&rxe->vhca_lock);
+	if (err) {
+		rxe_dbg_dev(rxe, "missing vHCA CQ record, err = %d\n", err);
+		goto err_out;
+	}
+	if (forced_vm_pgoff && forced_vm_pgoff != le64_to_cpu(image_cq.queue.offset))
+		return -EINVAL;
+	forced_vm_pgoff = le64_to_cpu(image_cq.queue.offset);
+	req.notify = le32_to_cpu(image_cq.notify);
+
 	err = rxe_add_to_pool(&rxe->cq_pool, cq);
 	if (err) {
 		rxe_dbg_dev(rxe, "unable to restore cq, err = %d\n", err);
@@ -1576,48 +1520,14 @@ static int rxe_restore_cq(struct ib_cq *ibcq, u32 target_handle,
 		rxe_dbg_cq(cq, "restore cq failed, err = %d\n", err);
 		goto err_cleanup;
 	}
+	cq->restore_notify = req.notify;
+	cq->restore_pending = true;
+	rxe_finalize(cq);
+	rxe_queue_mark_adopted(cq->queue);
 
-	/*
-	 * CRIU: round-trip the in-flight CQE ring. The CQ ring is a shared cdev
-	 * VMA that CRIU does not snapshot (it is remapped, not written back),
-	 * so unreaped CQEs and the cursors are shipped through
-	 * QUERY_CQ/RESTORE_CQ instead (mirrors the QP SQ/RQ image path). The
-	 * cursors are validated and seeded unconditionally (cheap, and correct
-	 * for a wrapped-but-empty ring); the ring image, when present
-	 * (cqe_image_bytes > 0 and an UHW_IN tail), is blitted first. The user
-	 * CQ ring is QUEUE_TYPE_TO_CLIENT so the seed goes through
-	 * rxe_cq_seed_ring (kernel-owned producer), NOT queue_seed_from_client
-	 * -- see the helper for why reuse would clobber slot 0.
-	 */
-	if (req.producer > cq->queue->index_mask ||
-	    req.consumer > cq->queue->index_mask) {
-		err = -EINVAL;
-		rxe_dbg_cq(cq, "restore cq: cursor out of range (prod=%u cons=%u mask=%u)\n",
-			   req.producer, req.consumer, cq->queue->index_mask);
-		goto err_cleanup;
-	}
-
-	if (req.cqe_image_bytes) {
-		err = rxe_restore_cq_inflight(cq, &req, udata);
-		if (err) {
-			rxe_dbg_cq(cq, "restore cq image failed, err = %d\n", err);
-			goto err_cleanup;
-		}
-	}
-
-	rxe_cq_seed_ring(cq->queue, req.producer, req.consumer);
-
-	/*
-	 * Cold-path, dynamic-debug gated: log the geometry, whether a source
-	 * pgoff was plumbed (0 => the mmap cannot alias the source page) and
-	 * the seeded cursors (read in the ring's own TO_CLIENT direction).
-	 */
 	rxe_dbg_cq(cq,
-		   "restore cq: cqe=%d forced_vm_pgoff=0x%llx image_bytes=%u q(prod=%u cons=%u)\n",
-		   attr->cqe, (unsigned long long)forced_vm_pgoff,
-		   req.cqe_image_bytes,
-		   queue_get_producer(cq->queue, cq->queue->type),
-		   queue_get_consumer(cq->queue, cq->queue->type));
+		   "restore cq: cqe=%d forced_vm_pgoff=0x%llx\n",
+		   attr->cqe, (unsigned long long)forced_vm_pgoff);
 
 	return 0;
 
