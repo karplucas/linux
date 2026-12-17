@@ -41,7 +41,10 @@ void rxe_cleanup_mcg(struct kref *kref);
 
 /* rxe_mmap.c */
 struct rxe_mmap_info {
+	struct rxe_dev		*rxe;
+	bool			adopted;
 	struct list_head	pending_mmaps;
+	struct list_head	mmap_infos;
 	struct ib_ucontext	*context;
 	struct kref		ref;
 	void			*obj;
@@ -52,7 +55,7 @@ struct rxe_mmap_info {
 void rxe_mmap_release(struct kref *ref);
 
 struct rxe_mmap_info *rxe_create_mmap_info(struct rxe_dev *dev, u32 size,
-					   struct ib_udata *udata, void *obj,
+					   struct ib_ucontext *context, void *obj,
 					   u64 forced_offset);
 
 int rxe_mmap(struct ib_ucontext *context, struct vm_area_struct *vma);

@@ -16,12 +16,13 @@ void rxe_mmap_release(struct kref *ref)
 {
 	struct rxe_mmap_info *ip = container_of(ref,
 					struct rxe_mmap_info, ref);
-	struct rxe_dev *rxe = to_rdev(ip->context->device);
+	struct rxe_dev *rxe = ip->rxe;
 
 	spin_lock_bh(&rxe->pending_lock);
 
 	if (!list_empty(&ip->pending_mmaps))
 		list_del(&ip->pending_mmaps);
+	list_del(&ip->mmap_infos);
 
 	spin_unlock_bh(&rxe->pending_lock);
 
@@ -41,6 +42,8 @@ int rxe_mmap(struct ib_ucontext *context, struct vm_area_struct *vma)
 	unsigned long offset = vma->vm_pgoff << PAGE_SHIFT;
 	unsigned long size = vma->vm_end - vma->vm_start;
 	struct rxe_mmap_info *ip, *pp;
+	unsigned long obj_pgoff = 0;
+	bool pending = false;
 	int ret;
 
 	/*
@@ -63,6 +66,20 @@ int rxe_mmap(struct ib_ucontext *context, struct vm_area_struct *vma)
 
 		goto found_it;
 	}
+	if (!to_ruc(context)->restore_mode)
+		goto not_found;
+	list_for_each_entry(ip, &rxe->mmap_infos, mmap_infos) {
+		u64 relative;
+
+		if (context != ip->context || offset < ip->info.offset)
+			continue;
+		relative = offset - ip->info.offset;
+		if (relative > ip->info.size || size > ip->info.size - relative)
+			continue;
+		obj_pgoff = relative >> PAGE_SHIFT;
+		goto found_it;
+	}
+not_found:
 	rxe_dbg_dev(rxe, "unable to find pending mmap info\n");
 	spin_unlock_bh(&rxe->pending_lock);
 	ret = -EINVAL;
@@ -79,10 +96,18 @@ found_it:
 		goto done;
 	}
 
-	list_del_init(&ip->pending_mmaps);
+	if (!list_empty(&ip->pending_mmaps)) {
+		list_del_init(&ip->pending_mmaps);
+		pending = true;
+	}
 	spin_unlock_bh(&rxe->pending_lock);
 
-	ret = remap_vmalloc_range(vma, ip->obj, 0);
+	ret = remap_vmalloc_range(vma, ip->obj, obj_pgoff);
+	if (ret && pending) {
+		spin_lock_bh(&rxe->pending_lock);
+		list_add(&ip->pending_mmaps, &rxe->pending_mmaps);
+		spin_unlock_bh(&rxe->pending_lock);
+	}
 	kref_put(&ip->ref, rxe_mmap_release);
 	if (ret)
 		rxe_dbg_dev(rxe, "err %d from remap_vmalloc_range\n", ret);
@@ -109,26 +134,27 @@ done:
  * (mmap_offset_lock is leaf).
  */
 struct rxe_mmap_info *rxe_create_mmap_info(struct rxe_dev *rxe, u32 size,
-					   struct ib_udata *udata, void *obj,
+					   struct ib_ucontext *context, void *obj,
 					   u64 forced_offset)
 {
 	struct rxe_mmap_info *ip;
 	struct rxe_mmap_info *cur;
 
-	if (!udata)
+	if (forced_offset && (!PAGE_ALIGNED(forced_offset) ||
+			      forced_offset > S64_MAX - ALIGN(size, SHMLBA)))
 		return ERR_PTR(-EINVAL);
 
-	ip = kmalloc_obj(*ip);
+	ip = kzalloc_obj(*ip);
 	if (!ip)
 		return ERR_PTR(-ENOMEM);
 
 	size = PAGE_ALIGN(size);
 
 	INIT_LIST_HEAD(&ip->pending_mmaps);
+	INIT_LIST_HEAD(&ip->mmap_infos);
 	ip->info.size = size;
-	ip->context =
-		container_of(udata, struct uverbs_attr_bundle, driver_udata)
-			->context;
+	ip->context = context;
+	ip->rxe = rxe;
 	ip->obj = obj;
 	kref_init(&ip->ref);
 
@@ -139,8 +165,9 @@ struct rxe_mmap_info *rxe_create_mmap_info(struct rxe_dev *rxe, u32 size,
 		rxe->mmap_offset = ALIGN(PAGE_SIZE, SHMLBA);
 
 	if (forced_offset) {
-		list_for_each_entry(cur, &rxe->pending_mmaps, pending_mmaps) {
-			if (cur->info.offset == forced_offset) {
+		list_for_each_entry(cur, &rxe->mmap_infos, mmap_infos) {
+			if (cur->info.offset < forced_offset + size &&
+			    forced_offset < cur->info.offset + cur->info.size) {
 				spin_unlock_bh(&rxe->mmap_offset_lock);
 				spin_unlock_bh(&rxe->pending_lock);
 				kfree(ip);
@@ -170,6 +197,7 @@ struct rxe_mmap_info *rxe_create_mmap_info(struct rxe_dev *rxe, u32 size,
 	spin_unlock_bh(&rxe->mmap_offset_lock);
 
 	list_add(&ip->pending_mmaps, &rxe->pending_mmaps);
+	list_add(&ip->mmap_infos, &rxe->mmap_infos);
 
 	spin_unlock_bh(&rxe->pending_lock);
 

@@ -91,8 +91,7 @@ int rxe_srq_from_init(struct rxe_dev *rxe, struct rxe_srq *srq,
 	return 0;
 
 err_free:
-	vfree(q->buf);
-	kfree(q);
+	rxe_queue_cleanup(q);
 err_out:
 	return err;
 }

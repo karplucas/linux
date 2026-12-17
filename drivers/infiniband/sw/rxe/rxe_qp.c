@@ -280,8 +280,7 @@ static int rxe_init_sq(struct rxe_qp *qp, struct ib_qp_init_attr *init,
 	return 0;
 
 err_free:
-	vfree(qp->sq.queue->buf);
-	kfree(qp->sq.queue);
+	rxe_queue_cleanup(qp->sq.queue);
 	qp->sq.queue = NULL;
 err_out:
 	return err;
@@ -375,8 +374,7 @@ static int rxe_init_rq(struct rxe_qp *qp, struct ib_qp_init_attr *init,
 	return 0;
 
 err_free:
-	vfree(qp->rq.queue->buf);
-	kfree(qp->rq.queue);
+	rxe_queue_cleanup(qp->rq.queue);
 	qp->rq.queue = NULL;
 err_out:
 	return err;

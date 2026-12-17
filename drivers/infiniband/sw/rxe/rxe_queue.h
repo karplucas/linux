@@ -60,6 +60,7 @@ enum queue_type {
 struct rxe_queue_buf;
 
 struct rxe_queue {
+	bool			adopted;
 	struct rxe_dev		*rxe;
 	struct rxe_queue_buf	*buf;
 	struct rxe_mmap_info	*ip;
@@ -75,6 +76,16 @@ struct rxe_queue {
 	 */
 	u32			index;
 };
+
+static inline void rxe_queue_mark_adopted(struct rxe_queue *q)
+{
+	q->adopted = true;
+	WRITE_ONCE(q->ip->adopted, true);
+}
+
+struct rxe_queue *rxe_vhca_get_queue(struct ib_ucontext *uc, u64 offset,
+				     int *count, unsigned int size,
+				     enum queue_type type);
 
 int do_mmap_info(struct rxe_dev *rxe, struct mminfo __user *outbuf,
 		 struct ib_udata *udata, struct rxe_queue_buf *buf,
@@ -92,6 +103,8 @@ int rxe_queue_resize(struct rxe_queue *q, unsigned int *num_elem_p,
 		     spinlock_t *producer_lock, spinlock_t *consumer_lock);
 
 void rxe_queue_cleanup(struct rxe_queue *queue);
+
+int rxe_queue_sync_for_restore(struct rxe_queue *queue);
 
 static inline u32 queue_next_index(struct rxe_queue *q, int index)
 {

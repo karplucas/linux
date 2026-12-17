@@ -5,6 +5,7 @@
  */
 
 #include <linux/vmalloc.h>
+#include <rdma/uverbs_ioctl.h>
 #include "rxe.h"
 #include "rxe_loc.h"
 #include "rxe_queue.h"
@@ -14,42 +15,31 @@ int do_mmap_info(struct rxe_dev *rxe, struct mminfo __user *outbuf,
 		 size_t buf_size, struct rxe_mmap_info **ip_p,
 		 u64 forced_offset)
 {
-	int err;
-	struct rxe_mmap_info *ip = NULL;
+	struct rxe_mmap_info *ip;
 
+	if (*ip_p) {
+		if (outbuf && copy_to_user(outbuf, &(*ip_p)->info, sizeof(ip->info)))
+			return -EFAULT;
+		return 0;
+	}
 	if (outbuf) {
-		ip = rxe_create_mmap_info(rxe, buf_size, udata, buf,
-					  forced_offset);
-		if (IS_ERR(ip)) {
-			err = PTR_ERR(ip);
-			goto err1;
-		}
+		struct uverbs_attr_bundle *attrs;
 
-		/*
-		 * rxe_create_mmap_info() has already inserted ip into
-		 * rxe->pending_mmaps under pending_lock so concurrent
-		 * forced-offset callers see our claim. If the userspace
-		 * copy of mminfo fails, undo the insertion before
-		 * freeing -- otherwise an mmap() racing the failed
-		 * create call would find a dangling entry.
-		 */
-		if (copy_to_user(outbuf, &ip->info, sizeof(ip->info))) {
-			err = -EFAULT;
-			goto err_undo;
-		}
+		if (!udata)
+			return -EINVAL;
+		attrs = container_of(udata, struct uverbs_attr_bundle, driver_udata);
+		ip = rxe_create_mmap_info(rxe, buf_size, attrs->context, buf,
+					  forced_offset);
+		if (IS_ERR(ip))
+			return PTR_ERR(ip);
+
+		/* Queue cleanup owns the reference even if copy_to_user fails. */
+		*ip_p = ip;
+		if (copy_to_user(outbuf, &ip->info, sizeof(ip->info)))
+			return -EFAULT;
 	}
 
-	*ip_p = ip;
-
 	return 0;
-
-err_undo:
-	spin_lock_bh(&rxe->pending_lock);
-	list_del(&ip->pending_mmaps);
-	spin_unlock_bh(&rxe->pending_lock);
-	kfree(ip);
-err1:
-	return err;
 }
 
 inline void rxe_queue_reset(struct rxe_queue *q)
@@ -171,8 +161,7 @@ int rxe_queue_resize(struct rxe_queue *q, unsigned int *num_elem_p,
 	err = do_mmap_info(new_q->rxe, outbuf, udata, new_q->buf,
 			   new_q->buf_size, &new_q->ip, 0);
 	if (err) {
-		vfree(new_q->buf);
-		kfree(new_q);
+		rxe_queue_cleanup(new_q);
 		goto err1;
 	}
 
@@ -201,10 +190,44 @@ err1:
 
 void rxe_queue_cleanup(struct rxe_queue *q)
 {
-	if (q->ip)
+	if (q->ip) {
+		if (q->adopted)
+			WRITE_ONCE(q->ip->adopted, false);
 		kref_put(&q->ip->ref, rxe_mmap_release);
-	else
+	} else {
 		vfree(q->buf);
+	}
 
 	kfree(q);
+}
+
+int rxe_queue_sync_for_restore(struct rxe_queue *queue)
+{
+	struct rxe_queue_buf *buf = queue->buf;
+	u32 consumer;
+	u32 producer;
+
+	if (READ_ONCE(buf->log2_elem_size) != queue->log2_elem_size ||
+	    READ_ONCE(buf->index_mask) != queue->index_mask)
+		return -EINVAL;
+
+	/* Order later queue entry reads after the restored shared indices. */
+	producer = smp_load_acquire(&buf->producer_index);
+	/* See the producer index ordering above. */
+	consumer = smp_load_acquire(&buf->consumer_index);
+	if (producer > queue->index_mask || consumer > queue->index_mask)
+		return -EINVAL;
+
+	switch (queue->type) {
+	case QUEUE_TYPE_FROM_CLIENT:
+		queue->index = consumer;
+		break;
+	case QUEUE_TYPE_TO_CLIENT:
+		queue->index = producer;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return 0;
 }
