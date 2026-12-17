@@ -44,6 +44,10 @@ struct rxe_ucontext {
 	 * include/rdma/ib_verbs.h:ib_device_ops.ucontext_is_restore_mode.
 	 */
 	bool restore_mode;
+	bool restore_bound;
+	bool restore_finalized;
+	bool migration_registered;
+	u32 migration_ufile_id;
 };
 
 struct rxe_pd {
@@ -72,6 +76,11 @@ struct rxe_cq {
 	struct rxe_queue	*queue;
 	spinlock_t		cq_lock;
 	u8			notify;
+	u8			restore_notify;
+	u32			migration_uobject_handle;
+	bool			restore_pending;
+	bool			restore_finalized;
+	bool			migration_captured;
 	bool			is_user;
 	atomic_t		num_wq;
 };
@@ -306,6 +315,15 @@ struct rxe_qp {
 	 * task reservation (num_sched > num_done).
 	 */
 	bool			dp_frozen;
+	struct rxe_restore_qp_req migration_state;
+	u32			migration_uobject_handle;
+	bool			migration_captured;
+	bool			restore_retrans_pending;
+	bool			restore_rnr_pending;
+	u64			restore_retrans_remaining_ns;
+	u64			restore_rnr_remaining_ns;
+	struct rxe_qp_restore_state *restore_state;
+	bool			restore_finalized;
 
 	struct execute_work	cleanup_work;
 };
@@ -463,6 +481,12 @@ struct rxe_dev {
 
 	spinlock_t		mmap_offset_lock; /* guard mmap_offset */
 	u64			mmap_offset;
+
+	struct mutex		vhca_lock; /* protects staged image state */
+	void			*vhca_image;
+	size_t			vhca_image_length;
+	struct xarray		vhca_contexts;
+	bool			vhca_source_suspended;
 
 	atomic64_t		stats_counters[RXE_NUM_OF_COUNTERS];
 

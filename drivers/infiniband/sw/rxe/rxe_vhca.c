@@ -16,6 +16,16 @@ static_assert(sizeof(struct rxe_vhca_record_header) == 16);
 static_assert(sizeof(struct rxe_vhca_cq) == 32);
 static_assert(sizeof(struct rxe_vhca_resp_resource) == 64);
 
+struct rxe_vhca_backing {
+	struct list_head entry;
+	struct rxe_queue *queue;
+};
+
+struct rxe_vhca_staged_context {
+	struct list_head queues;
+	bool bound;
+};
+
 static int rxe_vhca_encode_resource_type(int type, u32 *image_type)
 {
 	switch (type) {
@@ -295,6 +305,284 @@ int rxe_vhca_read_record(struct rxe_vhca_reader *reader,
 	reader->offset = end;
 
 	return 1;
+}
+
+void rxe_vhca_clear_contexts(struct rxe_dev *rxe)
+{
+	struct rxe_vhca_staged_context *context;
+	unsigned long index;
+
+	xa_for_each(&rxe->vhca_contexts, index, context) {
+		struct rxe_vhca_backing *backing, *next;
+
+		list_for_each_entry_safe(backing, next, &context->queues, entry) {
+			rxe_queue_cleanup(backing->queue);
+			kfree(backing);
+		}
+		kfree(context);
+	}
+	xa_destroy(&rxe->vhca_contexts);
+	xa_init(&rxe->vhca_contexts);
+}
+
+static int rxe_vhca_stage_queue(struct rxe_dev *rxe,
+				struct rxe_vhca_staged_context *context,
+				const struct rxe_vhca_queue *desc,
+				enum queue_type type, u32 min_size, u32 max_size,
+				size_t *remaining)
+{
+	u32 shift = le32_to_cpu(desc->log2_elem_size);
+	u32 size = le32_to_cpu(desc->elem_size);
+	u64 offset = le64_to_cpu(desc->offset);
+	int count = le32_to_cpu(desc->index_mask);
+	struct rxe_vhca_backing *backing;
+	struct rxe_mmap_info *ip;
+	struct rxe_queue *queue;
+	u64 bytes;
+
+	if (!context || !offset || !PAGE_ALIGNED(offset) ||
+	    size < min_size || size > max_size ||
+	    shift != order_base_2(max_t(u32, cache_line_size(), size)) ||
+	    count < 0 || !is_power_of_2(count + 1U))
+		return -EBADMSG;
+
+	bytes = sizeof(struct rxe_queue_buf) + (((u64)count + 1) << shift);
+	if (bytes > *remaining || PAGE_ALIGN(bytes) != le32_to_cpu(desc->map_size))
+		return -EBADMSG;
+	*remaining -= PAGE_ALIGN(bytes);
+
+	backing = kmalloc_obj(*backing);
+	if (!backing)
+		return -ENOMEM;
+	queue = rxe_queue_init(rxe, &count, size, type);
+	if (!queue) {
+		kfree(backing);
+		return -ENOMEM;
+	}
+	ip = rxe_create_mmap_info(rxe, queue->buf_size, NULL, queue->buf, offset);
+	if (IS_ERR(ip)) {
+		rxe_queue_cleanup(queue);
+		kfree(backing);
+		return PTR_ERR(ip);
+	}
+	queue->ip = ip;
+	backing->queue = queue;
+	list_add_tail(&backing->entry, &context->queues);
+	return 0;
+}
+
+/* The object and the staged image share one mmap and its vmalloc pages. */
+struct rxe_queue *rxe_vhca_get_queue(struct ib_ucontext *uc, u64 offset,
+				     int *count, unsigned int size,
+				     enum queue_type type)
+{
+	struct rxe_vhca_staged_context *context;
+	struct rxe_dev *rxe = to_rdev(uc->device);
+	struct rxe_vhca_backing *backing;
+	struct rxe_queue *queue = NULL;
+
+	mutex_lock(&rxe->vhca_lock);
+	context = xa_load(&rxe->vhca_contexts, to_ruc(uc)->migration_ufile_id);
+	if (!context || !context->bound)
+		goto out;
+	list_for_each_entry(backing, &context->queues, entry) {
+		struct rxe_queue *q = backing->queue;
+
+		if (q->ip->info.offset != offset || q->ip->context != uc)
+			continue;
+		if (q->type != type || q->elem_size != size || *count < 0 ||
+		    roundup_pow_of_two(*count + 1U) - 1 != q->index_mask)
+			break;
+		queue = kmemdup(q, sizeof(*q), GFP_KERNEL);
+		if (queue) {
+			kref_get(&q->ip->ref);
+			*count = q->index_mask;
+		}
+		break;
+	}
+out:
+	mutex_unlock(&rxe->vhca_lock);
+	return queue;
+}
+
+bool rxe_vhca_ready(struct rxe_dev *rxe)
+{
+	struct rxe_vhca_staged_context *context;
+	unsigned long index;
+
+	xa_for_each(&rxe->vhca_contexts, index, context) {
+		struct rxe_vhca_backing *backing;
+
+		if (!context->bound)
+			return false;
+		list_for_each_entry(backing, &context->queues, entry)
+			if (!READ_ONCE(backing->queue->ip->adopted))
+				return false;
+	}
+	return true;
+}
+
+int rxe_vhca_index_contexts(struct rxe_dev *rxe)
+{
+	struct rxe_vhca_staged_context *context = NULL;
+	struct rxe_vhca_context_header header;
+	size_t remaining = SZ_1G;
+	struct rxe_vhca_record record;
+	struct rxe_vhca_reader reader;
+	int err;
+
+	err = rxe_vhca_reader_init(&reader, rxe->vhca_image,
+				   rxe->vhca_image_length);
+	if (err)
+		return err;
+
+	while ((err = rxe_vhca_read_record(&reader, &record)) > 0) {
+		u32 ufile_id;
+
+		if (record.type == RXE_VHCA_RECORD_CQ) {
+			struct rxe_vhca_cq cq;
+
+			memcpy(&cq, record.payload, sizeof(cq));
+			err = rxe_vhca_stage_queue(rxe, context, &cq.queue,
+						   QUEUE_TYPE_TO_CLIENT,
+						   sizeof(struct rxe_cqe),
+						   sizeof(struct rxe_cqe), &remaining);
+			if (err)
+				break;
+			continue;
+		}
+		if (record.type == RXE_VHCA_RECORD_QP) {
+			struct rxe_vhca_qp qp;
+
+			memcpy(&qp, record.payload, sizeof(qp));
+			if (qp.header.sq.offset != qp.state.sq_vm_pgoff ||
+			    qp.header.rq.offset != qp.state.rq_vm_pgoff) {
+				err = -EBADMSG;
+				break;
+			}
+			err = rxe_vhca_stage_queue(rxe, context, &qp.header.sq,
+						   QUEUE_TYPE_FROM_CLIENT,
+						   sizeof(struct rxe_send_wqe),
+						   RXE_MAX_WQE_SIZE, &remaining);
+			if (err)
+				break;
+			if (!memchr_inv(&qp.header.rq, 0, sizeof(qp.header.rq)))
+				continue;
+			err = rxe_vhca_stage_queue(rxe, context, &qp.header.rq,
+						   QUEUE_TYPE_FROM_CLIENT,
+						   sizeof(struct rxe_recv_wqe),
+						   RXE_MAX_WQE_SIZE, &remaining);
+			if (err)
+				break;
+			continue;
+		}
+		if (record.type != RXE_VHCA_RECORD_CONTEXT)
+			continue;
+		memcpy(&header, record.payload, sizeof(header));
+		ufile_id = le32_to_cpu(header.ufile_id);
+		context = kzalloc_obj(*context);
+		if (!context) {
+			err = -ENOMEM;
+			break;
+		}
+		INIT_LIST_HEAD(&context->queues);
+		err = xa_insert(&rxe->vhca_contexts, ufile_id, context,
+				GFP_KERNEL);
+		if (err) {
+			kfree(context);
+			break;
+		}
+	}
+	if (err < 0)
+		rxe_vhca_clear_contexts(rxe);
+
+	return err < 0 ? err : 0;
+}
+
+static void rxe_vhca_set_owner(struct rxe_dev *rxe,
+			       struct rxe_vhca_staged_context *context,
+			       struct ib_ucontext *owner)
+{
+	struct rxe_vhca_backing *backing;
+
+	spin_lock_bh(&rxe->pending_lock);
+	list_for_each_entry(backing, &context->queues, entry)
+		backing->queue->ip->context = owner;
+	spin_unlock_bh(&rxe->pending_lock);
+	context->bound = !!owner;
+}
+
+int rxe_vhca_bind_context(struct rxe_dev *rxe, struct rxe_ucontext *uc)
+{
+	u32 ufile_id = uc->migration_ufile_id;
+	struct rxe_vhca_staged_context *context;
+
+	context = xa_load(&rxe->vhca_contexts, ufile_id);
+	if (!context)
+		return -ENOENT;
+	if (context->bound)
+		return -EALREADY;
+
+	rxe_vhca_set_owner(rxe, context, &uc->ibuc);
+	return 0;
+}
+
+void rxe_vhca_unbind_context(struct rxe_dev *rxe, u32 ufile_id)
+{
+	struct rxe_vhca_staged_context *context;
+
+	context = xa_load(&rxe->vhca_contexts, ufile_id);
+	if (!context)
+		return;
+	rxe_vhca_set_owner(rxe, context, NULL);
+
+	/* Release an abandoned load when its last restore fd closes. */
+	{
+		unsigned long index;
+
+		xa_for_each(&rxe->vhca_contexts, index, context)
+			if (context->bound)
+				return;
+	}
+	rxe_vhca_clear_contexts(rxe);
+	kvfree(rxe->vhca_image);
+	rxe->vhca_image = NULL;
+	rxe->vhca_image_length = 0;
+}
+
+int rxe_vhca_find_cq(void *data, size_t length, u32 ufile_id,
+		     u32 uobject_handle, struct rxe_vhca_cq *cq)
+{
+	struct rxe_vhca_context_header context;
+	struct rxe_vhca_record record;
+	struct rxe_vhca_reader reader;
+	u32 remaining = 0;
+	bool match = false;
+	int err;
+
+	err = rxe_vhca_reader_init(&reader, data, length);
+	if (err)
+		return err;
+
+	while ((err = rxe_vhca_read_record(&reader, &record)) > 0) {
+		if (record.type == RXE_VHCA_RECORD_CONTEXT) {
+			if (record.length != sizeof(context))
+				return -EBADMSG;
+			memcpy(&context, record.payload, sizeof(context));
+			remaining = le32_to_cpu(context.cq_count);
+			match = le32_to_cpu(context.ufile_id) == ufile_id;
+			continue;
+		}
+		if (record.type != RXE_VHCA_RECORD_CQ || !remaining ||
+		    record.length != sizeof(*cq))
+			continue;
+		remaining--;
+		memcpy(cq, record.payload, sizeof(*cq));
+		if (match && le32_to_cpu(cq->uobject_handle) == uobject_handle)
+			return 0;
+	}
+
+	return err ?: -ENOENT;
 }
 
 int rxe_vhca_validate_contexts(const void *data, size_t length)

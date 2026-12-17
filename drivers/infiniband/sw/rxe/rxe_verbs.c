@@ -11,6 +11,7 @@
 #include "rxe.h"
 #include "rxe_queue.h"
 #include "rxe_hw_counters.h"
+#include "rxe_vhca.h"
 
 /* Driver-private RXE_IB_OBJECT_MIGRATE uverbs object (rxe_migrate.c). */
 extern const struct uapi_definition rxe_migrate_defs[];
@@ -244,14 +245,34 @@ static int rxe_alloc_ucontext(struct ib_ucontext *ibuc, struct ib_udata *udata)
 			return -EOPNOTSUPP;
 		if (req.reserved)
 			return -EINVAL;
-		if (req.flags & RXE_ALLOC_UCTX_RESTORE_MODE)
+		if (req.flags & RXE_ALLOC_UCTX_RESTORE_MODE) {
+			if (!req.ufile_id)
+				return -EINVAL;
 			uc->restore_mode = true;
+			uc->migration_ufile_id = req.ufile_id;
+		}
 	}
 
+	mutex_lock(&rxe->vhca_lock);
+	if (rxe->vhca_source_suspended || (rxe->vhca_image && !uc->restore_mode)) {
+		err = -EBUSY;
+		goto out;
+	}
+	if (rxe->vhca_image) {
+		err = rxe_vhca_bind_context(rxe, uc);
+		if (err)
+			goto out;
+		uc->restore_bound = true;
+	}
 	err = rxe_add_to_pool(&rxe->uc_pool, uc);
-	if (err)
-		rxe_err_dev(rxe, "unable to create uc\n");
-
+	if (err) {
+		if (uc->restore_bound)
+			rxe_vhca_unbind_context(rxe, uc->migration_ufile_id);
+		goto out;
+	}
+	rxe_finalize(uc);
+out:
+	mutex_unlock(&rxe->vhca_lock);
 	return err;
 }
 
@@ -263,8 +284,14 @@ static bool rxe_ucontext_is_restore_mode(struct ib_ucontext *ibuc)
 static void rxe_dealloc_ucontext(struct ib_ucontext *ibuc)
 {
 	struct rxe_ucontext *uc = to_ruc(ibuc);
+	struct rxe_dev *rxe = to_rdev(ibuc->device);
 	int err;
 
+	if (uc->restore_bound) {
+		mutex_lock(&rxe->vhca_lock);
+		rxe_vhca_unbind_context(rxe, uc->migration_ufile_id);
+		mutex_unlock(&rxe->vhca_lock);
+	}
 	err = rxe_cleanup(uc);
 	if (err)
 		rxe_err_uc(uc, "cleanup failed, err = %d\n", err);
