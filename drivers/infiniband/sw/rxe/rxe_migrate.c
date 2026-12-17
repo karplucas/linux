@@ -786,6 +786,184 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_SUSPEND_VHCA)(struct uverbs_attr_bundle 
 	return 0;
 }
 
+static int rxe_resume_vhca_cqs(struct rxe_dev *rxe)
+{
+	struct rxe_pool *pool = &rxe->cq_pool;
+	struct rxe_pool_elem *elem;
+	unsigned long index = 0;
+	int err = 0;
+
+	rcu_read_lock();
+	for (elem = xa_find(&pool->xa, &index, ULONG_MAX, XA_PRESENT);
+	     elem;
+	     elem = xa_find_after(&pool->xa, &index, ULONG_MAX, XA_PRESENT)) {
+		struct rxe_cq *cq = elem->obj;
+		unsigned long flags;
+
+		if (!kref_get_unless_zero(&elem->ref_cnt))
+			continue;
+		rcu_read_unlock();
+
+		if (cq->is_user && ib_cq_ucontext(&cq->ibcq) &&
+		    to_ruc(ib_cq_ucontext(&cq->ibcq))->restore_mode) {
+			if (!cq->queue) {
+				err = -EINVAL;
+			} else {
+				spin_lock_irqsave(&cq->cq_lock, flags);
+				if (cq->restore_finalized) {
+					err = 0;
+				} else if (!cq->restore_pending) {
+					err = -EINVAL;
+				} else {
+					err = rxe_queue_sync_for_restore(cq->queue);
+					if (!err) {
+						cq->notify = cq->restore_notify;
+						cq->restore_pending = false;
+						cq->restore_finalized = true;
+					}
+				}
+				spin_unlock_irqrestore(&cq->cq_lock, flags);
+			}
+		}
+
+		rxe_put(cq);
+		if (err)
+			return err;
+		rcu_read_lock();
+	}
+	rcu_read_unlock();
+
+	return 0;
+}
+
+static int rxe_resume_vhca_qps(struct rxe_dev *rxe)
+{
+	struct rxe_pool *pool = &rxe->qp_pool;
+	struct rxe_pool_elem *elem;
+	unsigned long index = 0;
+	int err = 0;
+
+	rcu_read_lock();
+	for (elem = xa_find(&pool->xa, &index, ULONG_MAX, XA_PRESENT);
+	     elem;
+	     elem = xa_find_after(&pool->xa, &index, ULONG_MAX, XA_PRESENT)) {
+		struct rxe_qp *qp = elem->obj;
+		unsigned long flags;
+
+		if (!kref_get_unless_zero(&elem->ref_cnt))
+			continue;
+		rcu_read_unlock();
+
+		if (!qp->is_user || !ib_qp_ucontext(&qp->ibqp) ||
+		    !to_ruc(ib_qp_ucontext(&qp->ibqp))->restore_mode)
+			goto next;
+
+		spin_lock_irqsave(&qp->state_lock, flags);
+		if (!qp->dp_frozen)
+			err = -EINVAL;
+		spin_unlock_irqrestore(&qp->state_lock, flags);
+		if (err)
+			goto next;
+
+		if (qp->sq.queue)
+			err = rxe_queue_sync_for_restore(qp->sq.queue);
+		if (!err && qp->rq.queue && !qp->srq)
+			err = rxe_queue_sync_for_restore(qp->rq.queue);
+		if (!err)
+			err = rxe_qp_finalize_restore(qp);
+
+next:
+		rxe_put(qp);
+		if (err)
+			return err;
+		rcu_read_lock();
+	}
+	rcu_read_unlock();
+
+	return 0;
+}
+
+static void rxe_resume_vhca_contexts(struct rxe_dev *rxe)
+{
+	struct rxe_pool *pool = &rxe->uc_pool;
+	struct rxe_pool_elem *elem;
+	unsigned long index = 0;
+
+	rcu_read_lock();
+	for (elem = xa_find(&pool->xa, &index, ULONG_MAX, XA_PRESENT);
+	     elem;
+	     elem = xa_find_after(&pool->xa, &index, ULONG_MAX, XA_PRESENT)) {
+		struct rxe_ucontext *uc = elem->obj;
+
+		if (uc->restore_mode)
+			WRITE_ONCE(uc->restore_finalized, true);
+	}
+	rcu_read_unlock();
+}
+
+static void rxe_resume_vhca_datapath(struct rxe_dev *rxe)
+{
+	struct rxe_pool *pool = &rxe->qp_pool;
+	struct rxe_pool_elem *elem;
+	unsigned long index = 0;
+
+	rcu_read_lock();
+	for (elem = xa_find(&pool->xa, &index, ULONG_MAX, XA_PRESENT);
+	     elem;
+	     elem = xa_find_after(&pool->xa, &index, ULONG_MAX, XA_PRESENT)) {
+		struct rxe_qp *qp = elem->obj;
+
+		if (!kref_get_unless_zero(&elem->ref_cnt))
+			continue;
+		rcu_read_unlock();
+
+		if (qp->is_user && ib_qp_ucontext(&qp->ibqp) &&
+		    to_ruc(ib_qp_ucontext(&qp->ibqp))->restore_mode) {
+			rxe_qp_restore_timers(qp);
+			rxe_qp_resume(qp);
+		}
+
+		rxe_put(qp);
+		rcu_read_lock();
+	}
+	rcu_read_unlock();
+}
+
+static int UVERBS_HANDLER(RXE_IB_METHOD_RESUME_VHCA)(struct uverbs_attr_bundle *attrs)
+{
+	struct ib_ucontext *ucontext = ib_uverbs_get_ucontext(attrs);
+	struct rxe_dev *rxe;
+	int err;
+
+	if (IS_ERR(ucontext))
+		return PTR_ERR(ucontext);
+	if (!to_ruc(ucontext)->restore_mode)
+		return -EACCES;
+
+	rxe = to_rdev(ucontext->device);
+	mutex_lock(&rxe->vhca_lock);
+	if (!rxe->vhca_image || !rxe_vhca_ready(rxe)) {
+		mutex_unlock(&rxe->vhca_lock);
+		return -ENODATA;
+	}
+	err = rxe_resume_vhca_cqs(rxe);
+	if (!err)
+		err = rxe_resume_vhca_qps(rxe);
+	if (err) {
+		mutex_unlock(&rxe->vhca_lock);
+		return err;
+	}
+
+	rxe_resume_vhca_contexts(rxe);
+	rxe_resume_vhca_datapath(rxe);
+	rxe_vhca_clear_contexts(rxe);
+	kvfree(rxe->vhca_image);
+	rxe->vhca_image = NULL;
+	rxe->vhca_image_length = 0;
+	mutex_unlock(&rxe->vhca_lock);
+	return 0;
+}
+
 static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_QP)(
 	struct uverbs_attr_bundle *attrs)
 {
@@ -961,6 +1139,8 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_SRQ)(
 				   q, blob.producer, blob.consumer);
 }
 
+DECLARE_UVERBS_NAMED_METHOD(RXE_IB_METHOD_RESUME_VHCA);
+
 DECLARE_UVERBS_NAMED_METHOD(RXE_IB_METHOD_SUSPEND_VHCA,
 			    UVERBS_ATTR_PTR_IN(RXE_IB_ATTR_SUSPEND_VHCA,
 					       UVERBS_ATTR_TYPE(u8),
@@ -1040,6 +1220,7 @@ DECLARE_UVERBS_GLOBAL_METHODS(
 	&UVERBS_METHOD(RXE_IB_METHOD_QUERY_QP),
 	&UVERBS_METHOD(RXE_IB_METHOD_QUERY_CQ),
 	&UVERBS_METHOD(RXE_IB_METHOD_QUERY_SRQ),
+	&UVERBS_METHOD(RXE_IB_METHOD_RESUME_VHCA),
 	&UVERBS_METHOD(RXE_IB_METHOD_REGISTER_CONTEXT),
 	&UVERBS_METHOD(RXE_IB_METHOD_SUSPEND_VHCA));
 
