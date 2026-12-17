@@ -3,6 +3,7 @@ obj-$(CONFIG_RDMA_RXE) += rdma_rxe.o
 
 rdma_rxe-y := \
 	rxe.o \
+	rxe_vhca.o \
 	rxe_comp.o \
 	rxe_req.o \
 	rxe_resp.o \

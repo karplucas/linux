@@ -74,4 +74,60 @@ struct rxe_vhca_resp_resource {
 	} data;
 };
 
+struct rxe_vhca_writer {
+	u8 *data;
+	size_t capacity;
+	size_t length;
+};
+
+struct rxe_vhca_reader {
+	const u8 *data;
+	size_t length;
+	size_t offset;
+};
+
+struct rxe_vhca_record {
+	const u8 *payload;
+	size_t length;
+	u32 type;
+	u32 flags;
+};
+
+struct rxe_restore_qp_req;
+struct resp_res;
+struct rxe_dev;
+struct rxe_ucontext;
+struct rxe_qp;
+
+int rxe_restore_receive(struct rxe_qp *qp, const struct rxe_vhca_recv *recv);
+int rxe_vhca_writer_init(struct rxe_vhca_writer *writer, void *data,
+			 size_t capacity);
+int rxe_vhca_write_record(struct rxe_vhca_writer *writer, u32 type,
+			  u32 flags, const void *payload, size_t length);
+int rxe_vhca_reader_init(struct rxe_vhca_reader *reader, const void *data,
+			 size_t length);
+int rxe_vhca_read_record(struct rxe_vhca_reader *reader,
+			 struct rxe_vhca_record *record);
+int rxe_vhca_validate_contexts(const void *data, size_t length);
+int rxe_vhca_index_contexts(struct rxe_dev *rxe);
+void rxe_vhca_clear_contexts(struct rxe_dev *rxe);
+int rxe_vhca_bind_context(struct rxe_dev *rxe, struct rxe_ucontext *uc);
+void rxe_vhca_unbind_context(struct rxe_dev *rxe, u32 ufile_id);
+bool rxe_vhca_ready(struct rxe_dev *rxe);
+int rxe_vhca_find_cq(void *data, size_t length, u32 ufile_id,
+		     u32 uobject_handle, struct rxe_vhca_cq *cq);
+int rxe_vhca_find_qp(void *data, size_t length, u32 ufile_id,
+		     u32 uobject_handle, struct rxe_restore_qp_req *state,
+		     struct resp_res **resources,
+		     struct rxe_vhca_qp_timers *timers,
+		     struct rxe_vhca_qp_runtime *runtime);
+int rxe_vhca_encode_resp_resource(struct rxe_vhca_resp_resource *record,
+				  u32 slot, const struct resp_res *resource);
+int rxe_vhca_decode_resp_resource(const struct rxe_vhca_resp_resource *record,
+				  u32 slots, struct resp_res *resource);
+int rxe_vhca_encode_qp_state(struct rxe_vhca_qp_state *image,
+			     const struct rxe_restore_qp_req *state);
+int rxe_vhca_decode_qp_state(const struct rxe_vhca_qp_state *image,
+			     struct rxe_restore_qp_req *state);
+
 #endif /* RXE_VHCA_H */
