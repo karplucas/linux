@@ -306,6 +306,7 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_CQ)(
 	struct uverbs_attr_bundle *attrs)
 {
 	struct rxe_query_cq_resp blob = {};
+	struct ib_uobject *uobject;
 	struct rxe_cq *cq;
 	struct ib_cq *ibcq;
 	int err;
@@ -315,54 +316,28 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_CQ)(
 		return PTR_ERR(ibcq);
 
 	cq = to_rcq(ibcq);
+	uobject = uverbs_attr_get_uobject(attrs, RXE_IB_ATTR_QUERY_CQ_HANDLE);
 
-	/* Kernel-mode CQs have no user mmap ring to round-trip. */
+	/* Kernel-mode CQs have no user mmap ring to identify. */
 	if (!cq->is_user || !cq->queue || !cq->queue->ip)
 		return -ENXIO;
 
 	blob.vm_pgoff = cq->queue->ip->info.offset;
 	blob.cqe      = ibcq->cqe;
-
-	/*
-	 * Snapshot the producer/consumer cursors coherently. cq_lock is an
-	 * irqsave spinlock and the copy_to_user / image emit below fault to
-	 * userspace and can sleep, so take it only long enough to read the
-	 * two cursors, then drop it. In the real CRIU flow the dumpee is
-	 * stopped and its feeding QPs are frozen, so the ring is quiescent
-	 * and the post-drop image read is stable; the lock just closes a
-	 * cross-context producer race.
-	 */
+	blob.queue_size = cq->queue->ip->info.size;
 	spin_lock_irq(&cq->cq_lock);
-	blob.producer = queue_get_producer(cq->queue, cq->queue->type);
-	blob.consumer = queue_get_consumer(cq->queue, cq->queue->type);
+	blob.notify = cq->notify;
 	spin_unlock_irq(&cq->cq_lock);
-
-	/*
-	 * cqe_image_bytes is the in-flight [consumer, producer) subspan
-	 * (unreaped completions), not the whole ring: the whole ring
-	 * overflows the u16 uverbs attr length for any non-trivial CQ.
-	 */
-	blob.cqe_image_bytes = ((blob.producer - blob.consumer) &
-				cq->queue->index_mask)
-			       << cq->queue->log2_elem_size;
-
 	err = uverbs_copy_to(attrs, RXE_IB_ATTR_QUERY_CQ_RESP_BLOB,
 			     &blob, sizeof(blob));
 	if (err)
 		return err;
 
-	return rxe_query_emit_ring(attrs, RXE_IB_ATTR_QUERY_CQ_RESP_CQE_IMAGE,
-				   cq->queue, blob.producer, blob.consumer);
+	cq->migration_uobject_handle = uobject->id;
+	cq->migration_captured = true;
+	return 0;
 }
 
-/*
- * QUERY_SRQ: a basic user SRQ's ring offset, size, limit and cursors, and
- * optionally the receives posted but not yet consumed. The responder
- * consumes WQEs and clears the limit under consumer_lock, so the snapshot
- * is taken under it; the producer is the dumpee's, which is stopped. An
- * SRQ-fed QP's responder may also hold a copy of one consumed WQE for a
- * message still arriving; that copy belongs to the QP, not the SRQ.
- */
 static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_SRQ)(
 	struct uverbs_attr_bundle *attrs)
 {
