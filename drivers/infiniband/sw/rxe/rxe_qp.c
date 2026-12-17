@@ -13,7 +13,15 @@
 #include "rxe.h"
 #include "rxe_loc.h"
 #include "rxe_queue.h"
+#include "rxe_vhca.h"
 #include "rxe_task.h"
+
+struct rxe_qp_restore_state {
+	struct rxe_restore_qp_req req;
+	struct rxe_vhca_qp_runtime runtime;
+	enum ib_qp_state qp_state;
+	u8 resources[];
+};
 
 #ifdef CONFIG_DEBUG_LOCK_ALLOC
 /*
@@ -248,8 +256,13 @@ static int rxe_init_sq(struct rxe_qp *qp, struct ib_qp_init_attr *init,
 	qp->sq.max_inline = wqe_size;
 	wqe_size += sizeof(struct rxe_send_wqe);
 
-	qp->sq.queue = rxe_queue_init(rxe, &qp->sq.max_wr, wqe_size,
-				      QUEUE_TYPE_FROM_CLIENT);
+	if (forced_vm_pgoff)
+		qp->sq.queue = rxe_vhca_get_queue(ib_qp_ucontext(&qp->ibqp),
+						  forced_vm_pgoff, &qp->sq.max_wr,
+						  wqe_size, QUEUE_TYPE_FROM_CLIENT);
+	else
+		qp->sq.queue = rxe_queue_init(rxe, &qp->sq.max_wr, wqe_size,
+					      QUEUE_TYPE_FROM_CLIENT);
 	if (!qp->sq.queue) {
 		rxe_err_qp(qp, "Unable to allocate send queue\n");
 		err = -ENOMEM;
@@ -345,8 +358,13 @@ static int rxe_init_rq(struct rxe_qp *qp, struct ib_qp_init_attr *init,
 	wqe_size = sizeof(struct rxe_recv_wqe) +
 				qp->rq.max_sge*sizeof(struct ib_sge);
 
-	qp->rq.queue = rxe_queue_init(rxe, &qp->rq.max_wr, wqe_size,
-				      QUEUE_TYPE_FROM_CLIENT);
+	if (forced_vm_pgoff)
+		qp->rq.queue = rxe_vhca_get_queue(ib_qp_ucontext(&qp->ibqp),
+						  forced_vm_pgoff, &qp->rq.max_wr,
+						  wqe_size, QUEUE_TYPE_FROM_CLIENT);
+	else
+		qp->rq.queue = rxe_queue_init(rxe, &qp->rq.max_wr, wqe_size,
+					      QUEUE_TYPE_FROM_CLIENT);
 	if (!qp->rq.queue) {
 		rxe_err_qp(qp, "Unable to allocate recv queue\n");
 		err = -ENOMEM;
@@ -514,9 +532,9 @@ int rxe_qp_restore_wire_state(struct rxe_qp *qp,
 	qp->mtu			 = ib_mtu_enum_to_int(req->path_mtu);
 
 	qp->attr.retry_cnt	 = req->retry_cnt;
-	qp->comp.retry_cnt	 = req->retry_cnt;
+	qp->comp.retry_cnt	 = req->retry_cnt_left;
 	qp->attr.rnr_retry	 = req->rnr_retry;
-	qp->comp.rnr_retry	 = req->rnr_retry;
+	qp->comp.rnr_retry	 = req->rnr_retry_left;
 	qp->attr.min_rnr_timer	 = req->min_rnr_timer;
 
 	qp->attr.timeout	 = req->timeout;
@@ -559,7 +577,7 @@ int rxe_qp_restore_wire_state(struct rxe_qp *qp,
 	 * last ack/nak emitted), so they are independent of whether the
 	 * local SQ was in-flight: a drained / pure-responder QP still needs
 	 * them. Restore unconditionally here rather than in
-	 * rxe_qp_restore_inflight() (which only runs when an SQ/RQ/res image
+	 * rxe_qp_restore_resources() (which only runs when a resource image
 	 * tail is present). Without resp.opcode in particular, a peer
 	 * replaying a multi-packet RDMA WRITE/SEND hits check_op_seq() with
 	 * resp.opcode == OPCODE_NONE -> RESPST_ERR_MISSING_OPCODE_FIRST ->
@@ -571,23 +589,6 @@ int rxe_qp_restore_wire_state(struct rxe_qp *qp,
 	qp->resp.status		 = req->resp_status;
 	qp->resp.aeth_syndrome	 = req->resp_aeth_syndrome;
 
-	/*
-	 * Seed the freshly-created ring cursors to the source base so the
-	 * shared-page producer/consumer that userspace reads agree with
-	 * qp->req.wqe_index. Without this the ring is left at 0/0 while
-	 * wqe_index sits at the source base: the first post-restore
-	 * post_send lands at slot 0, but the requester computes
-	 * wqe_index == producer and skips the WQE forever (no packet,
-	 * post_send hangs). For a drained QP the source cursors equal the
-	 * wqe_index base, so producer/consumer/wqe_index stay coherent.
-	 */
-	if (qp->sq.queue)
-		queue_seed_from_client(qp->sq.queue, req->sq_producer,
-				 req->sq_consumer);
-	if (qp->rq.queue && !qp->srq)
-		queue_seed_from_client(qp->rq.queue, req->rq_producer,
-				 req->rq_consumer);
-
 	spin_lock_irqsave(&qp->state_lock, flags);
 	qp->attr.qp_state	 = state;
 	qp->attr.cur_qp_state	 = state;
@@ -596,56 +597,122 @@ int rxe_qp_restore_wire_state(struct rxe_qp *qp,
 	return 0;
 }
 
-/*
- * Apply a non-drained QP's captured in-flight datapath onto the freshly
- * created rings, after rxe_qp_restore_wire_state() has stamped the
- * PSNs/AV/attrs. Each image is the [consumer, producer) subspan QUERY_QP
- * emitted; queue_inflight_restore() scatters it back to the same absolute
- * slots (validating the geometry against the cursors, -EINVAL on
- * mismatch) so the resumed client's cached indices still point at the
- * right WQEs. A drained QP has no image tail and never reaches here.
- */
-/*
- * Reinstate the message the responder was part way through: an RDMA
- * WRITE's cursors, and for a SEND the receive it had taken, with its
- * progress. The image comes from userspace, so check everything the
- * datapath indexes with before the next packet of the message uses it.
- */
-static int rxe_qp_restore_responder(struct rxe_qp *qp,
+static int rxe_qp_restore_resources(struct rxe_qp *qp,
 				    const struct rxe_restore_qp_req *req,
-				    const struct rxe_qp_resp_image *img)
+				    const void *res_image)
 {
-	u32 mid = rxe_resp_mid_message(req->resp_opcode);
-	const struct rxe_recv_wqe *wqe = (const void *)(img + 1);
-	const struct rxe_dma_info *dma = &wqe->dma;
+	if (res_image) {
+		size_t want = (size_t)qp->attr.max_dest_rd_atomic *
+			      sizeof(struct resp_res);
+
+		if (!qp->resp.resources || want == 0 ||
+		    want != req->res_image_bytes)
+			return -EINVAL;
+		memcpy(qp->resp.resources, res_image, want);
+		qp->resp.res_head = req->res_head;
+		qp->resp.res_tail = req->res_tail;
+	}
+
+	return 0;
+}
+
+static int rxe_validate_restore_resources(const struct rxe_restore_qp_req *req,
+					  const struct resp_res *resources)
+{
+	u32 count = req->max_dest_rd_atomic;
+	u32 i;
+
+	if (!count)
+		return (req->res_head || req->res_tail ||
+			req->res_image_bytes) ? -EINVAL : 0;
+	if (!resources || req->res_head >= count || req->res_tail >= count)
+		return -EINVAL;
+
+	for (i = 0; i < count; i++) {
+		const struct resp_res *res = &resources[i];
+
+		if (!res->type)
+			continue;
+		switch (res->type) {
+		case RXE_READ_MASK:
+		case RXE_ATOMIC_MASK:
+		case RXE_ATOMIC_WRITE_MASK:
+		case RXE_FLUSH_MASK:
+			break;
+		default:
+			return -EINVAL;
+		}
+
+		if (res->replay != 0 && res->replay != 1)
+			return -EINVAL;
+		if (res->first_psn > BTH_PSN_MASK ||
+		    res->last_psn > BTH_PSN_MASK ||
+		    res->cur_psn > BTH_PSN_MASK ||
+		    res->state < rdatm_res_state_next ||
+		    res->state > rdatm_res_state_replay)
+			return -EINVAL;
+		if (res->type == RXE_READ_MASK &&
+		    res->read.resid > res->read.length)
+			return -EINVAL;
+	}
+
+	return 0;
+}
+
+int rxe_qp_stage_restore(struct rxe_qp *qp,
+			 const struct rxe_restore_qp_req *req,
+			 enum ib_qp_state state, const void *res_image,
+			 const struct rxe_vhca_qp_runtime *runtime)
+{
+	struct rxe_qp_restore_state *restore;
+	size_t bytes = req->res_image_bytes;
+
+	if (qp->restore_state || qp->restore_finalized)
+		return -EALREADY;
+	if (bytes && !res_image)
+		return -EINVAL;
+	if (rxe_validate_restore_resources(req, res_image))
+		return -EINVAL;
+
+	restore = kvzalloc(struct_size(restore, resources, bytes), GFP_KERNEL);
+	if (!restore)
+		return -ENOMEM;
+
+	restore->req = *req;
+	restore->runtime = *runtime;
+	restore->qp_state = state;
+	if (bytes)
+		memcpy(restore->resources, res_image, bytes);
+	qp->restore_state = restore;
+
+	return 0;
+}
+
+int rxe_restore_receive(struct rxe_qp *qp, const struct rxe_vhca_recv *recv)
+{
+	struct rxe_recv_wqe *wqe = &qp->resp.srq_wqe.wqe;
+	struct rxe_dma_info *dma = &wqe->dma;
 	u64 total = 0, done = 0;
 	unsigned int i, max_sge;
 
-	if (!mid || req->resp_image_bytes < sizeof(*img) ||
-	    req->resp_image_bytes != sizeof(*img) + img->wqe_bytes ||
-	    img->reserved || !(mid & RXE_SEND_MASK) != !img->wqe_bytes)
+	if (!(rxe_resp_mid_message(qp->resp.opcode) & RXE_SEND_MASK))
+		return memchr_inv(recv, 0, sizeof(*recv)) ? -EINVAL : 0;
+	if (!recv->num_sge)
 		return -EINVAL;
-
-	qp->resp.va = img->va;
-	qp->resp.offset = img->offset;
-	qp->resp.resid = img->resid;
-	qp->resp.length = img->length;
-	qp->resp.rkey = img->rkey;
-	qp->resp.drop_msg = !!img->drop_msg;
-	if (!img->wqe_bytes)
-		return 0;
-
-	if (qp->srq)
-		max_sge = qp->srq->rq.max_sge;
-	else if (qp->rq.queue)
-		max_sge = qp->rq.max_sge;
-	else
+	max_sge = qp->srq ? qp->srq->rq.max_sge : qp->rq.max_sge;
+	dma->num_sge = le32_to_cpu(recv->num_sge);
+	if (dma->num_sge > max_sge || dma->num_sge > RXE_MAX_SGE)
 		return -EINVAL;
-	if (img->wqe_bytes < sizeof(*wqe) || dma->num_sge > max_sge ||
-	    dma->num_sge > RXE_MAX_SGE ||
-	    img->wqe_bytes != sizeof(*wqe) + dma->num_sge * sizeof(dma->sge[0]))
-		return -EINVAL;
-
+	wqe->wr_id = le64_to_cpu(recv->wr_id);
+	dma->length = le32_to_cpu(recv->length);
+	dma->resid = le32_to_cpu(recv->resid);
+	dma->cur_sge = le32_to_cpu(recv->cur_sge);
+	dma->sge_offset = le32_to_cpu(recv->sge_offset);
+	for (i = 0; i < dma->num_sge; i++) {
+		dma->sge[i].addr = le64_to_cpu(recv->sge[i].addr);
+		dma->sge[i].length = le32_to_cpu(recv->sge[i].length);
+		dma->sge[i].lkey = le32_to_cpu(recv->sge[i].lkey);
+	}
 	for (i = 0; i < dma->num_sge; i++)
 		total += dma->sge[i].length;
 	if (dma->length != total || dma->resid > dma->length ||
@@ -667,65 +734,61 @@ static int rxe_qp_restore_responder(struct rxe_qp *qp,
 	if (!qp->srq && queue_empty(qp->rq.queue, qp->rq.queue->type))
 		return -EINVAL;
 
-	memcpy(&qp->resp.srq_wqe, wqe, img->wqe_bytes);
-	qp->resp.wqe = &qp->resp.srq_wqe.wqe;
+	qp->resp.wqe = wqe;
 	return 0;
 }
 
-int rxe_qp_restore_inflight(struct rxe_qp *qp,
-			    const struct rxe_restore_qp_req *req,
-			    const void *sq_image, const void *rq_image,
-			    const void *res_image, const void *resp_image)
+int rxe_qp_finalize_restore(struct rxe_qp *qp)
 {
+	struct rxe_qp_restore_state *restore = qp->restore_state;
 	int err;
 
-	if (sq_image) {
-		if (!qp->sq.queue)
-			return -EINVAL;
-		err = queue_inflight_restore(qp->sq.queue, req->sq_producer,
-					     req->sq_consumer, sq_image,
-					     req->sq_image_bytes);
+	if (qp->restore_finalized)
+		return 0;
+	if (!restore)
+		return -EINVAL;
+
+	err = rxe_qp_restore_wire_state(qp, &restore->req,
+					restore->qp_state);
+	if (err)
+		return err;
+
+	if (restore->req.res_image_bytes) {
+		err = rxe_qp_restore_resources(qp, &restore->req,
+					       restore->resources);
 		if (err)
 			return err;
-		queue_seed_from_client(qp->sq.queue, req->sq_producer,
-				 req->sq_consumer);
-		/*
-		 * Rewind the requester to the unacked tail so it replays the
-		 * whole [consumer, producer) window; the peer drops duplicate
-		 * PSNs. rxe_qp_resume() arms the retry that resets each
-		 * blitted WQE's DMA cursor before the send_task runs.
-		 */
-		qp->req.wqe_index = req->sq_consumer & qp->sq.queue->index_mask;
 	}
 
-	if (rq_image) {
-		if (!qp->rq.queue || qp->srq)
-			return -EINVAL;
-		err = queue_inflight_restore(qp->rq.queue, req->rq_producer,
-					     req->rq_consumer, rq_image,
-					     req->rq_image_bytes);
-		if (err)
-			return err;
-		queue_seed_from_client(qp->rq.queue, req->rq_producer,
-				 req->rq_consumer);
-	}
+	err = rxe_restore_receive(qp, &restore->runtime.recv);
+	if (err)
+		return err;
+	qp->resp.va = restore->runtime.resp_va;
+	qp->resp.offset = restore->runtime.resp_offset;
+	qp->resp.resid = restore->runtime.resp_resid;
+	qp->resp.rkey = restore->runtime.resp_rkey;
+	qp->resp.length = restore->runtime.resp_length;
 
-	if (res_image) {
-		size_t want = (size_t)qp->attr.max_dest_rd_atomic *
-			      sizeof(struct resp_res);
-
-		if (!qp->resp.resources || want == 0 ||
-		    want != req->res_image_bytes)
-			return -EINVAL;
-		memcpy(qp->resp.resources, res_image, want);
-		qp->resp.res_head = req->res_head;
-		qp->resp.res_tail = req->res_tail;
-	}
-
-	if (resp_image)
-		return rxe_qp_restore_responder(qp, req, resp_image);
-
+	kvfree(restore);
+	qp->restore_state = NULL;
+	qp->restore_finalized = true;
 	return 0;
+}
+
+void rxe_qp_restore_timers(struct rxe_qp *qp)
+{
+	unsigned long delay;
+
+	if (qp->restore_retrans_pending) {
+		delay = nsecs_to_jiffies(qp->restore_retrans_remaining_ns);
+		mod_timer(&qp->retrans_timer, jiffies + max(delay, 1UL));
+		qp->restore_retrans_pending = false;
+	}
+	if (qp->restore_rnr_pending) {
+		delay = nsecs_to_jiffies(qp->restore_rnr_remaining_ns);
+		mod_timer(&qp->rnr_nak_timer, jiffies + max(delay, 1UL));
+		qp->restore_rnr_pending = false;
+	}
 }
 
 /* called by the query qp verb */
@@ -1266,6 +1329,9 @@ static void rxe_qp_do_cleanup(struct work_struct *work)
 {
 	struct rxe_qp *qp = container_of(work, typeof(*qp), cleanup_work.work);
 	unsigned long flags;
+
+	kvfree(qp->restore_state);
+	qp->restore_state = NULL;
 
 	spin_lock_irqsave(&qp->state_lock, flags);
 	qp->valid = 0;

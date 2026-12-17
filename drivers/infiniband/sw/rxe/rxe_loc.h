@@ -7,6 +7,8 @@
 #ifndef RXE_LOC_H
 #define RXE_LOC_H
 
+struct rxe_vhca_qp_runtime;
+
 /* rxe_av.c */
 void rxe_init_av(struct rdma_ah_attr *attr, struct rxe_av *av);
 int rxe_av_chk_attr(struct rxe_qp *qp, struct rdma_ah_attr *attr);
@@ -113,11 +115,6 @@ int rxe_qp_from_init(struct rxe_dev *rxe, struct rxe_qp *qp, struct rxe_pd *pd,
 int rxe_qp_restore_wire_state(struct rxe_qp *qp,
 			      const struct rxe_restore_qp_req *req,
 			      enum ib_qp_state state);
-int rxe_qp_restore_inflight(struct rxe_qp *qp,
-			    const struct rxe_restore_qp_req *req,
-			    const void *sq_image, const void *rq_image,
-			    const void *res_image, const void *resp_image);
-
 /*
  * RXE_SEND_MASK or RXE_WRITE_MASK when the responder's last @opcode
  * began a SEND or RDMA WRITE it has not finished, else 0.
@@ -133,6 +130,13 @@ static inline u32 rxe_resp_mid_message(int opcode)
 		return 0;
 	return mask & (RXE_SEND_MASK | RXE_WRITE_MASK);
 }
+
+int rxe_qp_stage_restore(struct rxe_qp *qp,
+			 const struct rxe_restore_qp_req *req,
+			 enum ib_qp_state state, const void *res_image,
+			 const struct rxe_vhca_qp_runtime *runtime);
+int rxe_qp_finalize_restore(struct rxe_qp *qp);
+void rxe_qp_restore_timers(struct rxe_qp *qp);
 int rxe_qp_to_init(struct rxe_qp *qp, struct ib_qp_init_attr *init);
 int rxe_qp_chk_attr(struct rxe_dev *rxe, struct rxe_qp *qp,
 		    struct ib_qp_attr *attr, int mask);

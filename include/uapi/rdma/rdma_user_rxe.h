@@ -290,11 +290,12 @@ struct rxe_create_qp_resp {
  * rxe has no firmware. Every byte of wire-relevant QP state that the
  * destination cannot re-derive from the generic RESTORE_QP method attrs
  * (cap / type / state / create_flags / pd / cqs) must travel in this
- * blob and be stamped directly by rxe_restore_qp. This is the rxe
+ * blob and be staged by rxe_restore_qp. RESUME_VHCA applies it after
+ * queue mappings are restored. This is the rxe
  * mirror of "mlx5 sources it from FW": same logical QP state, different
- * backing store per driver. The restore verb is single-shot -- it lands
- * the QP directly at its captured final state with no kernel-side
- * ib_modify_qp chain and no userspace modify replay.
+ * backing store per driver. Finalization lands the QP directly at its
+ * captured state with no kernel-side ib_modify_qp chain and no userspace
+ * modify replay.
  *
  * Fields fall into three groups.
  *
@@ -331,38 +332,27 @@ struct rxe_create_qp_resp {
  *       because the generic RESTORE_QP method exposes only
  *       create_flags, not the legacy sq_sig_all bit.
  *
- * Internal cursors ib_modify_qp cannot express -- the precise reason a
+ * Internal protocol state ib_modify_qp cannot express -- the precise reason a
  * create+modify replay cannot faithfully restore an in-flight QP:
  *   @req_psn   next PSN the requester will send (qp->req.psn).
  *   @comp_psn  next PSN the completer expects ACKed (qp->comp.psn).
  *   @resp_psn  next request PSN the responder expects (qp->resp.psn).
  *   @resp_msn  responder message sequence number (qp->resp.msn).
- *   @req_wqe_index  requester's SQ consumer cursor (qp->req.wqe_index).
+ *   @req_wqe_index  requester's current WQE position (qp->req.wqe_index).
  *   @ssn  send sequence number (qp->ssn).
  *
- * In-flight (non-drained) datapath state. A QP frozen (not drained) at
- * the snapshot point may have posted-but-unsent / sent-but-unacked SQ
- * work, pre-posted RQ buffers, and RC responder replay resources. The
- * fixed header carries the cursors + responder scalars; the
- * variable-length ring/resource byte images travel out-of-band (QUERY_QP
- * image attrs; RESTORE_QP UHW_IN tail) and are located by the
- * @*_image_bytes counts. All-zero here (and zero-length images) means a
- * drained/idle QP -- the cursor-only restore path. QUERY_QP leaves this
- * whole group zero until the in-flight QP slice lands; a drained QP
- * needs only the groups above.
- *   @sq_producer / @sq_consumer  SQ ring shared-page indices. Together
- *       with @req_wqe_index they bracket the three SQ regions
- *       (unsent / unacked / retired); restore rewinds the requester to
- *       @sq_consumer and replays [@sq_consumer, @sq_producer).
- *   @rq_producer / @rq_consumer  RQ ring indices (pre-posted recv WQEs).
+ * In-flight responder state. SQ and RQ entries and their cursors are copied
+ * as mapped memory by CRIU, then synchronized with RESUME_VHCA.
+ * @sq_queue_size and @rq_queue_size report the complete mapped allocation
+ * lengths on query and must be zero on restore. The queue cursors must also
+ * be zero on restore.
  *   @resp_ack_psn / @resp_opcode / @resp_status / @resp_aeth_syndrome
  *       responder scalars not already covered by @resp_psn / @resp_msn.
  *   @res_head / @res_tail  RC responder-resources ring cursors.
- *   @sq_image_bytes / @rq_image_bytes / @res_image_bytes  byte lengths of
- *       the SQ slot region, RQ slot region, and responder-resources array
- *       images. Zero => that image is absent (drained ring / UD-UC with no
- *       responder array / SRQ-backed RQ, out of scope). The destination
- *       validates each against the freshly-created ring/array geometry.
+ *   @res_image_bytes  byte length of the responder-resources array appended
+ *       to this request. Zero means that the image is absent.
+ *   @retry_cnt_left / @rnr_retry_left  live remaining retry budgets. These
+ *       are separate from the configured @retry_cnt and @rnr_retry values.
  *
  * Size note: well over the 8-byte inline-attr threshold (see
  * rxe_restore_cq_req), so the uverbs dispatcher always takes the
@@ -397,45 +387,21 @@ struct rxe_restore_qp_req {
 	__u8		sq_sig_all;
 	__u8		resp_aeth_syndrome;	/* qp->resp.aeth_syndrome */
 	__u16		reserved;
-	__u32		sq_producer;		/* SQ buf->producer_index */
-	__u32		sq_consumer;		/* SQ buf->consumer_index */
-	__u32		rq_producer;		/* RQ buf->producer_index */
-	__u32		rq_consumer;		/* RQ buf->consumer_index */
+	__u32		sq_producer;		/* must be zero */
+	__u32		sq_consumer;		/* must be zero */
+	__u32		rq_producer;		/* must be zero */
+	__u32		rq_consumer;		/* must be zero */
 	__u32		resp_ack_psn;		/* qp->resp.ack_psn */
 	__s32		resp_opcode;		/* qp->resp.opcode (-1 idle) */
 	__u32		resp_status;		/* qp->resp.status (ib_wc_status) */
 	__u32		res_head;		/* qp->resp.res_head */
 	__u32		res_tail;		/* qp->resp.res_tail */
-	__u32		sq_image_bytes;		/* SQ slot region byte count */
-	__u32		rq_image_bytes;		/* RQ slot region byte count */
+	__u32		sq_queue_size;		/* query output; restore must be zero */
+	__u32		rq_queue_size;		/* query output; restore must be zero */
 	__u32		res_image_bytes;	/* responder-resources byte count */
-	__u32		resp_image_bytes;	/* struct rxe_qp_resp_image */
-	__u32		reserved2;
-};
-
-/*
- * The message the responder is part way through, set exactly when
- * @resp_opcode is the FIRST or MIDDLE packet of a SEND or RDMA WRITE.
- * It follows the responder resources in the RESTORE_QP UHW_IN tail and
- * is RXE_IB_ATTR_QUERY_QP_RESP_RESPONDER of the query.
- *
- *   @va / @offset / @resid / @length / @rkey  the RDMA WRITE's target
- *       cursors (qp->resp.*), looked up again with each packet.
- *   @drop_msg  the responder is dropping the rest of a UC message.
- *   @wqe_bytes  for a SEND, the receive it has taken: a struct
- *       rxe_recv_wqe whose dma fields hold the progress, followed by
- *       its dma.num_sge struct rxe_sge; 0 for an RDMA WRITE. A QP with
- *       its own receive queue also still holds this receive in its ring.
- */
-struct rxe_qp_resp_image {
-	__aligned_u64	va;
-	__aligned_u64	offset;
-	__u32		resid;
-	__u32		length;
-	__u32		rkey;
-	__u32		drop_msg;
-	__u32		wqe_bytes;
-	__u32		reserved;
+	__u8		retry_cnt_left;
+	__u8		rnr_retry_left;
+	__u8		reserved2[6];
 };
 
 struct rxe_create_srq_resp {

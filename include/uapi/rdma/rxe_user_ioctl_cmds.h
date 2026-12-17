@@ -40,48 +40,15 @@ enum rxe_ib_query_qp_attrs {
 	 * is not standard-queryable.
 	 */
 	RXE_IB_ATTR_QUERY_QP_RESP_USER_HANDLE,
-	/*
-	 * In-flight SQ ring image (optional): the live [consumer, producer)
-	 * subspan, round-tripped opaquely into the RESTORE_QP UHW_IN tail.
-	 * Byte length is reported in rxe_restore_qp_req::sq_image_bytes;
-	 * absent/zero-length for a drained QP. Attr ids +4/+5 (RQ / responder
-	 * resources) are added by the following commits.
-	 */
+	/* Reserved compatibility attributes. RXE no longer emits queue data. */
 	RXE_IB_ATTR_QUERY_QP_RESP_SQ_IMAGE,
-	/*
-	 * In-flight RQ ring image (optional): the live [consumer, producer)
-	 * subspan, sized by rxe_restore_qp_req::rq_image_bytes. Absent for a
-	 * drained or SRQ-fed QP. Attr id +5 (responder resources) is added by
-	 * the following commit.
-	 */
 	RXE_IB_ATTR_QUERY_QP_RESP_RQ_IMAGE,
-	/*
-	 * In-flight responder-resources image (optional): the RC responder's
-	 * max_dest_rd_atomic-entry duplicate-read / atomic replay table,
-	 * emitted verbatim. Byte length is reported in
-	 * rxe_restore_qp_req::res_image_bytes; absent for a drained QP or one
-	 * with no inbound RDMA-read/atomic capacity.
-	 */
-	RXE_IB_ATTR_QUERY_QP_RESP_RES,
-	/*
-	 * The message the responder is part way through (optional), a
-	 * struct rxe_qp_resp_image of rxe_restore_qp_req::resp_image_bytes.
-	 * Absent between messages. The query fails with -EAGAIN for a SEND
-	 * in progress that holds no receive, which the datapath never leaves.
-	 */
-	RXE_IB_ATTR_QUERY_QP_RESP_RESPONDER,
 };
 
 enum rxe_ib_query_cq_attrs {
 	RXE_IB_ATTR_QUERY_CQ_HANDLE = (1U << UVERBS_ID_NS_SHIFT),
 	RXE_IB_ATTR_QUERY_CQ_RESP_BLOB,
-	/*
-	 * In-flight CQE ring image (optional): a variable-length raw byte
-	 * region appended on QUERY_CQ. Length is reported in
-	 * rxe_query_cq_resp::cqe_image_bytes. Declared now so the ABI is
-	 * stable, but left unfilled (zero-length) until the in-flight CQ
-	 * slice; a drained CQ carries no unreaped completions.
-	 */
+	/* Reserved compatibility attribute. RXE no longer emits queue data. */
 	RXE_IB_ATTR_QUERY_CQ_RESP_CQE_IMAGE,
 };
 

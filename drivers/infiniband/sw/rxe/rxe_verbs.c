@@ -669,81 +669,20 @@ err_out:
 	return err;
 }
 
-/*
- * CRIU-restore variant of rxe_create_qp. The generic
- * UVERBS_METHOD_RESTORE_QP dispatcher has already gated on
- * ucontext_is_restore_mode(), reserved @target_handle in the ufile idr
- * via rdma_alloc_begin_uobject_at_handle(), validated qp_type against
- * the v0 set {RC,UC,UD}, validated qp_state against {RESET,INIT,RTR,RTS},
- * rejected any SRQ reference (no RESTORE_SRQ at v0), and pre-stamped the
- * ib_qp shell (device/pd/qp_type/send_cq/recv_cq/event handlers,
- * qp_num=0). It passes the hw-agnostic @cap, captured @qp_state, and
- * @create_flags; the rxe-private wire state rides in the UHW
- * (struct rxe_restore_qp_req).
- *
- * Unlike mlx5 -- whose QPC is preserved verbatim by LOAD_VHCA_STATE --
- * rxe has no firmware, so this handler reconstructs the entire QP from
- * scratch and stamps every wire-relevant byte from the UHW: it installs
- * the QP at the *source qpn* (rxe qpns are wire-visible, BTH DestQP, so
- * the peer's in-flight packets must keep addressing the same number --
- * the QP analogue of rxe_restore_mr's lkey/rkey identity contract),
- * binds the SQ/RQ ring mmaps at the source vm_pgoffs, then lands the QP
- * directly at its captured final state via rxe_qp_restore_wire_state
- * with no ib_modify_qp chain.
- *
- * A drained source ships the fixed rxe_restore_qp_req header alone and
- * takes the cursor-only fast path. A non-drained source appends its live
- * SQ/RQ ring subspans and responder-resources array in the UHW_IN tail
- * (located by the header's {sq,rq,res}_image_bytes); rxe_restore_qp_inflight
- * slices and applies them. The restored QP is installed datapath-frozen
- * so the replay does not fire until the orchestrator thaws the ucontext.
- */
-static int rxe_restore_qp_inflight(struct rxe_qp *qp,
-				   const struct rxe_restore_qp_req *req,
-				   struct ib_udata *udata)
+/* Keep the QP inactive until every restored queue has been validated. */
+static int rxe_stage_qp_restore(struct rxe_qp *qp,
+				const struct rxe_restore_qp_req *req,
+				enum ib_qp_state qp_state,
+				const struct resp_res *resources,
+				const struct rxe_vhca_qp_runtime *runtime)
 {
-	const void *sq_image = NULL, *rq_image = NULL, *res_image = NULL;
-	const void *resp_image = NULL;
-	const size_t hdr = sizeof(*req);
-	size_t tail, off;
-	void *buf;
-	int err;
+	size_t bytes;
 
-	tail = (size_t)req->sq_image_bytes + req->rq_image_bytes +
-	       req->res_image_bytes + req->resp_image_bytes;
-	/* Caller only invokes this for a tail; a header-sized inlen is drained. */
-	if (tail == 0 || udata->inlen != hdr + tail)
+	bytes = (size_t)req->max_dest_rd_atomic * sizeof(struct resp_res);
+	if (bytes != req->res_image_bytes || (bytes && !resources))
 		return -EINVAL;
 
-	buf = kvmalloc(udata->inlen, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-
-	err = ib_copy_from_udata(buf, udata, udata->inlen);
-	if (err)
-		goto out;
-
-	off = hdr;
-	if (req->sq_image_bytes) {
-		sq_image = buf + off;
-		off += req->sq_image_bytes;
-	}
-	if (req->rq_image_bytes) {
-		rq_image = buf + off;
-		off += req->rq_image_bytes;
-	}
-	if (req->res_image_bytes) {
-		res_image = buf + off;
-		off += req->res_image_bytes;
-	}
-	if (req->resp_image_bytes)
-		resp_image = buf + off;
-
-	err = rxe_qp_restore_inflight(qp, req, sq_image, rq_image, res_image,
-				      resp_image);
-out:
-	kvfree(buf);
-	return err;
+	return rxe_qp_stage_restore(qp, req, qp_state, resources, runtime);
 }
 
 static int rxe_restore_qp(struct ib_qp *ibqp, u32 target_handle,
@@ -756,9 +695,29 @@ static int rxe_restore_qp(struct ib_qp *ibqp, u32 target_handle,
 	struct rxe_qp *qp = to_rqp(ibqp);
 	struct rxe_create_qp_resp __user *uresp = NULL;
 	struct rxe_restore_qp_req req = {};
+	struct rxe_vhca_qp_timers timers = {};
+	struct rxe_vhca_qp_runtime runtime = {};
 	struct ib_qp_init_attr init = {};
+	struct ib_ucontext *ucontext;
+	struct resp_res *resources = NULL;
 	int err, cleanup_err;
-	size_t n;
+
+	ucontext = ib_qp_ucontext(ibqp);
+	if (!ucontext) {
+		err = -EINVAL;
+		goto err_out;
+	}
+	if (READ_ONCE(to_ruc(ucontext)->restore_finalized)) {
+		err = -EBUSY;
+		rxe_dbg_dev(rxe, "restore context is already finalized\n");
+		goto err_out;
+	}
+
+	if (ibqp->qp_type != IB_QPT_RC) {
+		err = -EOPNOTSUPP;
+		rxe_dbg_dev(rxe, "restore supports RC QPs only\n");
+		goto err_out;
+	}
 
 	/* rxe has no create_flags support (matches rxe_create_qp). */
 	if (create_flags) {
@@ -767,43 +726,35 @@ static int rxe_restore_qp(struct ib_qp *ibqp, u32 target_handle,
 		goto err_out;
 	}
 
-	/* Restore is always userspace-driven and must publish mminfo. */
-	if (!udata) {
-		err = -EINVAL;
-		rxe_dbg_dev(rxe, "restore qp requires udata, err = %d\n", err);
-		goto err_out;
-	}
-	if (udata->outlen < sizeof(*uresp)) {
-		err = -EINVAL;
-		rxe_dbg_dev(rxe, "malformed udata outbuf, err = %d\n", err);
-		goto err_out;
-	}
-	uresp = udata->outbuf;
+	if (udata && udata->outlen && udata->outlen < sizeof(*uresp))
+		return -EINVAL;
+	uresp = udata && udata->outlen ? udata->outbuf : NULL;
 	qp->is_user = true;
 
-	/*
-	 * UHW_IN carries the full rxe wire state (struct rxe_restore_qp_req).
-	 * Same inline-attr-threshold discipline as rxe_restore_cq: the
-	 * struct is sized strictly larger than __u64 so the dispatcher
-	 * takes the copy_from_user pointer path; reject anything in the
-	 * inline range to surface a malformed caller loudly.
-	 */
-	if (udata->inlen <= sizeof(__u64)) {
-		err = -EINVAL;
-		rxe_dbg_dev(rxe,
-			    "restore qp req inbuf must exceed inline-attr threshold (got %zu, need > %zu)\n",
-			    udata->inlen, sizeof(__u64));
-		goto err_out;
-	}
-	n = min_t(size_t, udata->inlen, sizeof(req));
-	err = ib_copy_from_udata(&req, udata, n);
+	mutex_lock(&rxe->vhca_lock);
+	err = rxe_vhca_find_qp(rxe->vhca_image, rxe->vhca_image_length,
+			       to_ruc(ucontext)->migration_ufile_id,
+			       target_handle, &req, &resources, &timers,
+			       &runtime);
+	mutex_unlock(&rxe->vhca_lock);
 	if (err) {
-		rxe_dbg_dev(rxe, "bad restore qp req, err = %d\n", err);
+		rxe_dbg_dev(rxe, "missing vHCA QP record, err = %d\n", err);
 		goto err_out;
 	}
-	if (req.reserved || req.reserved2) {
+	qp->restore_retrans_pending = timers.retrans_pending;
+	qp->restore_rnr_pending = timers.rnr_pending;
+	qp->restore_retrans_remaining_ns = timers.retrans_remaining_ns;
+	qp->restore_rnr_remaining_ns = timers.rnr_remaining_ns;
+	if (req.reserved || memchr_inv(req.reserved2, 0,
+				       sizeof(req.reserved2))) {
 		err = -EINVAL;
 		rxe_dbg_dev(rxe, "restore qp req reserved must be 0\n");
+		goto err_out;
+	}
+	if (req.sq_producer || req.sq_consumer || req.rq_producer ||
+	    req.rq_consumer || req.sq_queue_size || req.rq_queue_size) {
+		err = -EOPNOTSUPP;
+		rxe_dbg_dev(rxe, "restore qp queue images are unsupported\n");
 		goto err_out;
 	}
 	if (req.qpn == 0) {
@@ -811,22 +762,21 @@ static int rxe_restore_qp(struct ib_qp *ibqp, u32 target_handle,
 		rxe_dbg_dev(rxe, "restore qp req qpn must be non-zero\n");
 		goto err_out;
 	}
-	/* A QP on an SRQ has no receive queue for these to describe. */
-	if (ibqp->srq && (req.rq_vm_pgoff || req.rq_producer ||
-			  req.rq_consumer || req.rq_image_bytes)) {
+	if (!req.sq_vm_pgoff || !!ibqp->srq == !!req.rq_vm_pgoff) {
 		err = -EINVAL;
-		rxe_dbg_dev(rxe, "restore qp on an srq names a receive queue\n");
 		goto err_out;
 	}
-	/*
-	 * The packets that continue a message expect the receive and
-	 * cursors its start set up, so only the image may supply them.
-	 */
-	if (!rxe_resp_mid_message(req.resp_opcode) != !req.resp_image_bytes) {
+	if (req.max_rd_atomic > rxe->attr.max_qp_rd_atom ||
+	    req.max_dest_rd_atomic > rxe->attr.max_qp_rd_atom) {
 		err = -EINVAL;
-		rxe_dbg_dev(rxe,
-			    "restore qp responder opcode %d with %u image bytes\n",
-			    req.resp_opcode, req.resp_image_bytes);
+		rxe_dbg_dev(rxe, "restore qp RDMA atomic depth is too large\n");
+		goto err_out;
+	}
+	if (req.retry_cnt_left > 7 || req.rnr_retry_left > 7 ||
+	    (req.retry_cnt != 7 && req.retry_cnt_left > req.retry_cnt) ||
+	    (req.rnr_retry != 7 && req.rnr_retry_left > req.rnr_retry)) {
+		err = -EINVAL;
+		rxe_dbg_dev(rxe, "restore qp retry budget is invalid\n");
 		goto err_out;
 	}
 
@@ -875,31 +825,11 @@ static int rxe_restore_qp(struct ib_qp *ibqp, u32 target_handle,
 		goto err_cleanup;
 	}
 
-	err = rxe_qp_restore_wire_state(qp, &req, qp_state);
-	if (err) {
-		rxe_dbg_qp(qp, "restore qp wire state failed, err = %d\n", err);
-		goto err_cleanup;
-	}
-
-	/*
-	 * A UHW tail beyond the fixed header carries the source's in-flight
-	 * SQ/RQ ring images + responder resources; apply them over the rings
-	 * rxe_qp_from_init just built. Drained restores skip this.
-	 */
-	if (udata->inlen > sizeof(req)) {
-		err = rxe_restore_qp_inflight(qp, &req, udata);
-		if (err) {
-			rxe_dbg_qp(qp, "restore qp inflight failed, err = %d\n",
-				   err);
-			goto err_cleanup;
-		}
-	}
-
 	/*
 	 * Install the QP datapath-frozen, before rxe_finalize() makes it
 	 * reachable to rxe_rcv(). Neither the requester nor the responder
 	 * runs until the orchestrator thaws the whole ucontext with
-	 * FREEZE_CONTEXT(freeze=0) once the restore tree is consistent.
+	 * RESUME_VHCA once the restore tree is consistent.
 	 *
 	 * Do NOT kick send_task here to replay a restored in-flight window:
 	 * at this point the rest of the tree is still being rebuilt -- peer
@@ -910,7 +840,19 @@ static int rxe_restore_qp(struct ib_qp *ibqp, u32 target_handle,
 	 */
 	rxe_qp_pause(qp);
 
+	err = rxe_stage_qp_restore(qp, &req, qp_state, resources, &runtime);
+	kvfree(resources);
+	resources = NULL;
+	if (err) {
+		rxe_dbg_qp(qp, "restore qp state staging failed, err = %d\n",
+			   err);
+		goto err_cleanup;
+	}
+
 	rxe_finalize(qp);
+	rxe_queue_mark_adopted(qp->sq.queue);
+	if (!qp->srq)
+		rxe_queue_mark_adopted(qp->rq.queue);
 	return 0;
 
 err_cleanup:
@@ -918,6 +860,7 @@ err_cleanup:
 	if (cleanup_err)
 		rxe_err_qp(qp, "cleanup failed, err = %d\n", cleanup_err);
 err_out:
+	kvfree(resources);
 	rxe_err_dev(rxe, "returned err = %d\n", err);
 	return err;
 }
@@ -1425,6 +1368,7 @@ static int rxe_create_cq(struct ib_cq *ibcq, const struct ib_cq_init_attr *attr,
 		rxe_dbg_cq(cq, "create cq failed, err = %d\n", err);
 		goto err_cleanup;
 	}
+	rxe_finalize(cq);
 
 	return 0;
 
