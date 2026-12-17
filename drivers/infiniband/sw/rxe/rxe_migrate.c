@@ -2,15 +2,13 @@
 /*
  * Copyright (c) 2026 rxe CRIU migration. All rights reserved.
  *
- * Driver-private RXE_IB_OBJECT_MIGRATE uverbs object: the rxe arm of the
- * CRIU dump-side choreography. The generic restore path lives in the
- * UVERBS_OBJECT_RESTORE family; this object carries the dump-side queries
- * whose payloads are rxe-private.
+ * Driver-private RXE_IB_OBJECT_MIGRATE uverbs object: the RXE arm of the
+ * CRIU checkpoint and restore choreography. Generic object creation lives
+ * in UVERBS_OBJECT_RESTORE; this object carries RXE-private queries and
+ * vHCA suspend and resume operations.
  *
- * The object carries FREEZE_DATAPATH and FREEZE_CONTEXT plus the
- * dump-side query verbs QUERY_QP and QUERY_CQ, the counterparts to
- * UVERBS_METHOD_RESTORE_QP / RESTORE_CQ, and QUERY_SRQ. FREEZE_DATAPATH parks one QP;
- * FREEZE_CONTEXT parks every user QP owned by the calling uverbs fd.
+ * QUERY_QP and QUERY_CQ are the dump-side counterparts to
+ * UVERBS_METHOD_RESTORE_QP and UVERBS_METHOD_RESTORE_CQ.
  */
 
 #include <rdma/uverbs_ioctl.h>
@@ -20,131 +18,92 @@
 
 #include "rxe.h"
 #include "rxe_queue.h"
+#include "rxe_vhca.h"
 
 #define UVERBS_MODULE_NAME rdma_rxe
 #include <rdma/uverbs_named_ioctl.h>
 
 /*
- * Only connected/datagram transports carry the wire state QUERY_QP
- * emits. GSI/SMI and other special QP types are out of scope for CRIU
- * migration.
+ * RXE freeze drops packets that race with the context gate. Only RC has
+ * retransmission and duplicate suppression to recover them safely.
  */
 static int rxe_migrate_chk_qp_type(const struct ib_qp *ibqp)
 {
-	switch (ibqp->qp_type) {
-	case IB_QPT_RC:
-	case IB_QPT_UC:
-	case IB_QPT_UD:
+	if (ibqp->qp_type == IB_QPT_RC)
 		return 0;
-	default:
-		return -EOPNOTSUPP;
-	}
+
+	return -EOPNOTSUPP;
 }
 
-/*
- * FREEZE_DATAPATH: non-destructively park (freeze=1) or unpark
- * (freeze=0) a user QP's datapath so the dumper can take a coherent
- * PSN/cursor snapshot. rxe_qp_pause/resume are idempotent, so a repeated
- * freeze or thaw is harmless.
- */
-static int UVERBS_HANDLER(RXE_IB_METHOD_FREEZE_DATAPATH)(
-	struct uverbs_attr_bundle *attrs)
+static int UVERBS_HANDLER(RXE_IB_METHOD_SUSPEND_VHCA)(struct uverbs_attr_bundle *attrs)
 {
-	struct ib_qp *ibqp;
-	struct rxe_qp *qp;
-	u8 freeze;
-	int err;
-
-	ibqp = uverbs_attr_get_obj(attrs,
-				   RXE_IB_ATTR_FREEZE_DATAPATH_QP_HANDLE);
-	if (IS_ERR(ibqp))
-		return PTR_ERR(ibqp);
-
-	err = rxe_migrate_chk_qp_type(ibqp);
-	if (err)
-		return err;
-
-	err = uverbs_copy_from(&freeze, attrs,
-			       RXE_IB_ATTR_FREEZE_DATAPATH_FREEZE);
-	if (err)
-		return err;
-
-	qp = to_rqp(ibqp);
-
-	/* Only user QPs carry the datapath CRIU freezes. */
-	if (!qp->is_user)
-		return -ENXIO;
-
-	if (freeze)
-		rxe_qp_pause(qp);
-	else
-		rxe_qp_resume(qp);
-
-	return 0;
-}
-
-/*
- * Ucontext-scoped freeze-all: pause (or resume) every user QP owned by
- * the calling uverbs fd in a single call, for CRIU's early
- * CHECKPOINT_DEVICES hook (one ioctl, before per-QP fds are dumped).
- *
- * A driver module cannot reach the core-internal ufile object walk, so
- * the QP set is enumerated from rxe's own QP pool and filtered by owning
- * ucontext. rxe_qp_pause() drains the worker tasks and can sleep, so we
- * take a pool reference on each element under RCU and run the
- * pause/resume outside the read-side critical section.
- */
-static int UVERBS_HANDLER(RXE_IB_METHOD_FREEZE_CONTEXT)(
-	struct uverbs_attr_bundle *attrs)
-{
-	struct ib_ucontext *ucontext = ib_uverbs_get_ucontext(attrs);
 	struct rxe_pool_elem *elem;
+	struct ib_device *ibdev;
 	unsigned long index = 0;
-	struct rxe_pool *pool;
 	struct rxe_dev *rxe;
-	u8 freeze;
+	u8 suspend;
 	int err;
 
-	if (IS_ERR(ucontext))
-		return PTR_ERR(ucontext);
-
-	err = uverbs_copy_from(&freeze, attrs,
-			       RXE_IB_ATTR_FREEZE_CONTEXT_FREEZE);
+	err = uverbs_copy_from(&suspend, attrs,
+			       RXE_IB_ATTR_SUSPEND_VHCA);
 	if (err)
 		return err;
+	if (suspend > 1)
+		return -EINVAL;
+	ibdev = uverbs_attr_get_ibdev(attrs);
+	if (!ibdev)
+		return -ENODEV;
+	rxe = to_rdev(ibdev);
 
-	rxe = to_rdev(ucontext->device);
-	pool = &rxe->qp_pool;
+	mutex_lock(&rxe->vhca_lock);
+	if (suspend) {
+		rcu_read_lock();
+		for (elem = xa_find(&rxe->uc_pool.xa, &index, ULONG_MAX,
+				    XA_PRESENT); elem;
+		     elem = xa_find_after(&rxe->uc_pool.xa, &index, ULONG_MAX,
+					  XA_PRESENT)) {
+			struct rxe_ucontext *uc = elem->obj;
 
+			if (uc->restore_mode) {
+				rcu_read_unlock();
+				mutex_unlock(&rxe->vhca_lock);
+				return -EBUSY;
+			}
+		}
+		rcu_read_unlock();
+		if (rxe->vhca_source_suspended) {
+			mutex_unlock(&rxe->vhca_lock);
+			return -EALREADY;
+		}
+	} else if (!rxe->vhca_source_suspended) {
+		mutex_unlock(&rxe->vhca_lock);
+		return -EINVAL;
+	}
+
+	index = 0;
 	rcu_read_lock();
-	for (elem = xa_find(&pool->xa, &index, ULONG_MAX, XA_PRESENT);
+	for (elem = xa_find(&rxe->qp_pool.xa, &index, ULONG_MAX, XA_PRESENT);
 	     elem;
-	     elem = xa_find_after(&pool->xa, &index, ULONG_MAX, XA_PRESENT)) {
+	     elem = xa_find_after(&rxe->qp_pool.xa, &index, ULONG_MAX,
+				  XA_PRESENT)) {
 		struct rxe_qp *qp = elem->obj;
 
-		/* Pin across the (sleeping) pause; skip elems being freed. */
 		if (!kref_get_unless_zero(&elem->ref_cnt))
 			continue;
 		rcu_read_unlock();
-
-		/*
-		 * Only this ucontext's user QPs. Skip kernel QPs (no user
-		 * datapath) and QPs owned by other processes sharing the
-		 * device. Freezing is non-destructive (no IBTA transition),
-		 * so unlike the per-QP QUERY path there is no type gate.
-		 */
-		if (qp->is_user && ib_qp_ucontext(&qp->ibqp) == ucontext) {
-			if (freeze)
+		if (qp->is_user) {
+			if (suspend)
 				rxe_qp_pause(qp);
 			else
 				rxe_qp_resume(qp);
 		}
-
 		rxe_put(qp);
 		rcu_read_lock();
 	}
 	rcu_read_unlock();
 
+	rxe->vhca_source_suspended = suspend;
+	mutex_unlock(&rxe->vhca_lock);
 	return 0;
 }
 
@@ -455,21 +414,10 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_SRQ)(
 				   q, blob.producer, blob.consumer);
 }
 
-DECLARE_UVERBS_NAMED_METHOD(
-	RXE_IB_METHOD_FREEZE_DATAPATH,
-	UVERBS_ATTR_IDR(RXE_IB_ATTR_FREEZE_DATAPATH_QP_HANDLE,
-			UVERBS_OBJECT_QP,
-			UVERBS_ACCESS_READ,
-			UA_MANDATORY),
-	UVERBS_ATTR_PTR_IN(RXE_IB_ATTR_FREEZE_DATAPATH_FREEZE,
-			   UVERBS_ATTR_TYPE(u8),
-			   UA_MANDATORY));
-
-DECLARE_UVERBS_NAMED_METHOD(
-	RXE_IB_METHOD_FREEZE_CONTEXT,
-	UVERBS_ATTR_PTR_IN(RXE_IB_ATTR_FREEZE_CONTEXT_FREEZE,
-			   UVERBS_ATTR_TYPE(u8),
-			   UA_MANDATORY));
+DECLARE_UVERBS_NAMED_METHOD(RXE_IB_METHOD_SUSPEND_VHCA,
+			    UVERBS_ATTR_PTR_IN(RXE_IB_ATTR_SUSPEND_VHCA,
+					       UVERBS_ATTR_TYPE(u8),
+					       UA_MANDATORY));
 
 DECLARE_UVERBS_NAMED_METHOD(
 	RXE_IB_METHOD_QUERY_QP,
@@ -524,10 +472,9 @@ DECLARE_UVERBS_NAMED_METHOD(
 
 DECLARE_UVERBS_GLOBAL_METHODS(
 	RXE_IB_OBJECT_MIGRATE,
-	&UVERBS_METHOD(RXE_IB_METHOD_FREEZE_DATAPATH),
+	&UVERBS_METHOD(RXE_IB_METHOD_SUSPEND_VHCA),
 	&UVERBS_METHOD(RXE_IB_METHOD_QUERY_QP),
 	&UVERBS_METHOD(RXE_IB_METHOD_QUERY_CQ),
-	&UVERBS_METHOD(RXE_IB_METHOD_FREEZE_CONTEXT),
 	&UVERBS_METHOD(RXE_IB_METHOD_QUERY_SRQ));
 
 const struct uapi_definition rxe_migrate_defs[] = {
