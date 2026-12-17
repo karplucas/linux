@@ -23,6 +23,53 @@
 #define UVERBS_MODULE_NAME rdma_rxe
 #include <rdma/uverbs_named_ioctl.h>
 
+static void rxe_snapshot_qp(struct rxe_qp *qp,
+			    struct rxe_restore_qp_req *state)
+{
+	memset(state, 0, sizeof(*state));
+	state->qpn = qp->ibqp.qp_num;
+	if (qp->sq.queue->ip)
+		state->sq_vm_pgoff = qp->sq.queue->ip->info.offset;
+	if (qp->rq.queue && qp->rq.queue->ip)
+		state->rq_vm_pgoff = qp->rq.queue->ip->info.offset;
+	state->sq_queue_size = qp->sq.queue->ip->info.size;
+	if (qp->rq.queue)
+		state->rq_queue_size = qp->rq.queue->ip->info.size;
+	memcpy(&state->av, &qp->pri_av, sizeof(state->av));
+	state->dest_qp_num = qp->attr.dest_qp_num;
+	state->qkey = qp->attr.qkey;
+	state->sq_psn = qp->attr.sq_psn;
+	state->rq_psn = qp->attr.rq_psn;
+	state->qp_access_flags = qp->attr.qp_access_flags;
+	state->max_rd_atomic = qp->attr.max_rd_atomic;
+	state->max_dest_rd_atomic = qp->attr.max_dest_rd_atomic;
+	state->pkey_index = qp->attr.pkey_index;
+	state->path_mtu = qp->attr.path_mtu;
+	state->retry_cnt = qp->attr.retry_cnt;
+	state->rnr_retry = qp->attr.rnr_retry;
+	state->retry_cnt_left = qp->comp.retry_cnt;
+	state->rnr_retry_left = qp->comp.rnr_retry;
+	state->min_rnr_timer = qp->attr.min_rnr_timer;
+	state->timeout = qp->attr.timeout;
+	state->port_num = qp->attr.port_num;
+	state->sq_sig_all = qp->sq_sig_type == IB_SIGNAL_ALL_WR;
+	state->req_psn = qp->req.psn;
+	state->comp_psn = qp->comp.psn;
+	state->resp_psn = qp->resp.psn;
+	state->resp_msn = qp->resp.msn;
+	state->req_wqe_index = qp->req.wqe_index;
+	state->ssn = atomic_read(&qp->ssn);
+	state->resp_ack_psn = qp->resp.ack_psn;
+	state->resp_opcode = qp->resp.opcode;
+	state->resp_status = qp->resp.status;
+	state->resp_aeth_syndrome = qp->resp.aeth_syndrome;
+	state->res_head = qp->resp.res_head;
+	state->res_tail = qp->resp.res_tail;
+	if (qp->resp.resources && qp->attr.max_dest_rd_atomic)
+		state->res_image_bytes = qp->attr.max_dest_rd_atomic *
+					 sizeof(struct resp_res);
+}
+
 /*
  * RXE freeze drops packets that race with the context gate. Only RC has
  * retransmission and duplicate suppression to recover them safely.
@@ -107,75 +154,11 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_SUSPEND_VHCA)(struct uverbs_attr_bundle 
 	return 0;
 }
 
-/*
- * Emit one optional ring image attr, shipping only the in-flight
- * [consumer, producer) subspan rather than the whole ring. @producer /
- * @consumer are the caller's coherent cursor snapshot; the emitted image
- * agrees byte-for-byte with the cursors carried in the resp blob. A level
- * ring (or a dumper that didn't ask for the attr) is a no-op; a
- * provided-but-too-small buffer is a hard error. Linearizing the live
- * subspan keeps a default ib_send_bw ring under the u16 uverbs attr
- * length that a whole-ring blit would overflow.
- */
-static int rxe_query_emit_ring(struct uverbs_attr_bundle *attrs, u16 attr_id,
-			       const struct rxe_queue *q,
-			       u32 producer, u32 consumer)
-{
-	u32 count = (producer - consumer) & q->index_mask;
-	size_t bytes = (size_t)count << q->log2_elem_size;
-	int user_len, ret;
-	void *tmp;
-
-	if (!uverbs_attr_is_valid(attrs, attr_id) || bytes == 0)
-		return 0;
-
-	user_len = uverbs_attr_get_len(attrs, attr_id);
-	if (user_len < 0)
-		return 0;
-	if ((u32)user_len < bytes)
-		return -ENOSPC;
-
-	tmp = kvmalloc(bytes, GFP_KERNEL);
-	if (!tmp)
-		return -ENOMEM;
-
-	ret = queue_inflight_capture(q, producer, consumer, tmp, bytes);
-	if (ret >= 0)
-		ret = uverbs_copy_to(attrs, attr_id, tmp, bytes);
-
-	kvfree(tmp);
-	return ret;
-}
-
-/*
- * Emit one optional fixed-length image attr verbatim (no ring cursors).
- * Used for the responder-resources array, which is a plain
- * max_dest_rd_atomic-entry table, not a producer/consumer ring. Same
- * optional / too-small-is-fatal contract as rxe_query_emit_ring().
- */
-static int rxe_query_emit_image(struct uverbs_attr_bundle *attrs, u16 attr_id,
-				const void *data, u32 len)
-{
-	int user_len;
-
-	if (!uverbs_attr_is_valid(attrs, attr_id) || len == 0)
-		return 0;
-
-	user_len = uverbs_attr_get_len(attrs, attr_id);
-	if (user_len < 0)
-		return 0;
-	if ((u32)user_len < len)
-		return -ENOSPC;
-
-	return uverbs_copy_to(attrs, attr_id, data, len);
-}
-
 static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_QP)(
 	struct uverbs_attr_bundle *attrs)
 {
 	struct rxe_restore_qp_req blob = {};
-	struct rxe_qp_resp_image *rimg;
-	u32 mid, wqe_bytes = 0;
+	struct ib_uobject *uobject;
 	struct ib_qp *ibqp;
 	u64 user_handle;
 	struct rxe_qp *qp;
@@ -190,89 +173,14 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_QP)(
 		return err;
 
 	qp = to_rqp(ibqp);
+	uobject = uverbs_attr_get_uobject(attrs, RXE_IB_ATTR_QUERY_QP_HANDLE);
 
 	/* No user-side wire state to emit for kernel QPs. */
-	if (!qp->is_user || !qp->sq.queue)
+	if (!qp->is_user || !qp->sq.queue || !qp->sq.queue->ip ||
+	    (!qp->srq && (!qp->rq.queue || !qp->rq.queue->ip)))
 		return -ENXIO;
 
-	/* Identity + ring mmap offsets. */
-	blob.qpn = ibqp->qp_num;
-	if (qp->sq.queue->ip)
-		blob.sq_vm_pgoff = qp->sq.queue->ip->info.offset;
-	if (qp->rq.queue && qp->rq.queue->ip)
-		blob.rq_vm_pgoff = qp->rq.queue->ip->info.offset;
-
-	/* ib_qp_attr-class wire state. */
-	memcpy(&blob.av, &qp->pri_av, sizeof(blob.av));
-	blob.dest_qp_num	= qp->attr.dest_qp_num;
-	blob.qkey		= qp->attr.qkey;
-	blob.sq_psn		= qp->attr.sq_psn;
-	blob.rq_psn		= qp->attr.rq_psn;
-	blob.qp_access_flags	= qp->attr.qp_access_flags;
-	blob.max_rd_atomic	= qp->attr.max_rd_atomic;
-	blob.max_dest_rd_atomic = qp->attr.max_dest_rd_atomic;
-	blob.pkey_index		= qp->attr.pkey_index;
-	blob.path_mtu		= qp->attr.path_mtu;
-	blob.retry_cnt		= qp->attr.retry_cnt;
-	blob.rnr_retry		= qp->attr.rnr_retry;
-	blob.min_rnr_timer	= qp->attr.min_rnr_timer;
-	blob.timeout		= qp->attr.timeout;
-	blob.port_num		= qp->attr.port_num;
-	blob.sq_sig_all		= (qp->sq_sig_type == IB_SIGNAL_ALL_WR) ? 1 : 0;
-
-	/* Live cursors ib_modify_qp cannot express. */
-	blob.req_psn		= qp->req.psn;
-	blob.comp_psn		= qp->comp.psn;
-	blob.resp_psn		= qp->resp.psn;
-	blob.resp_msn		= qp->resp.msn;
-	blob.req_wqe_index	= qp->req.wqe_index;
-	blob.ssn		= atomic_read(&qp->ssn);
-
-	/*
-	 * In-flight SQ/RQ rings: the cursors locate the live
-	 * [consumer, producer) work and {sq,rq}_image_bytes is that subspan's
-	 * byte length (0 for a drained ring, where producer == consumer). An
-	 * SRQ-fed QP has no private receive queue, so its RQ cursors stay
-	 * zero. The responder scalars + resources array below carry the RC
-	 * duplicate-read / atomic replay state. All these stay zero for a
-	 * drained QP, so the drained dump path is unchanged.
-	 */
-	blob.sq_producer = queue_get_producer(qp->sq.queue, qp->sq.queue->type);
-	blob.sq_consumer = queue_get_consumer(qp->sq.queue, qp->sq.queue->type);
-	blob.sq_image_bytes = ((blob.sq_producer - blob.sq_consumer) &
-			       qp->sq.queue->index_mask)
-			      << qp->sq.queue->log2_elem_size;
-
-	if (qp->rq.queue && !qp->srq) {
-		blob.rq_producer = queue_get_producer(qp->rq.queue,
-						      qp->rq.queue->type);
-		blob.rq_consumer = queue_get_consumer(qp->rq.queue,
-						      qp->rq.queue->type);
-		blob.rq_image_bytes = ((blob.rq_producer - blob.rq_consumer) &
-				       qp->rq.queue->index_mask)
-				      << qp->rq.queue->log2_elem_size;
-	}
-
-	blob.resp_ack_psn	= qp->resp.ack_psn;
-	blob.resp_opcode	= qp->resp.opcode;
-	blob.resp_status	= qp->resp.status;
-	blob.resp_aeth_syndrome	= qp->resp.aeth_syndrome;
-	blob.res_head		= qp->resp.res_head;
-	blob.res_tail		= qp->resp.res_tail;
-	if (qp->resp.resources && qp->attr.max_dest_rd_atomic)
-		blob.res_image_bytes = qp->attr.max_dest_rd_atomic *
-				       sizeof(struct resp_res);
-
-	mid = rxe_resp_mid_message(qp->resp.opcode);
-	if (mid & RXE_SEND_MASK) {
-		/* A SEND in progress holds its receive; never dump one without. */
-		if (!qp->resp.wqe)
-			return -EAGAIN;
-		wqe_bytes = sizeof(struct rxe_recv_wqe) +
-			    qp->resp.wqe->dma.num_sge * sizeof(struct rxe_sge);
-	}
-	if (mid)
-		blob.resp_image_bytes = sizeof(*rimg) + wqe_bytes;
+	rxe_snapshot_qp(qp, &blob);
 
 	err = uverbs_copy_to(attrs, RXE_IB_ATTR_QUERY_QP_RESP_BLOB,
 			     &blob, sizeof(blob));
@@ -290,48 +198,10 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_QP)(
 	if (err)
 		return err;
 
-	/*
-	 * In-flight images (optional PTR_OUT attrs): the live SQ/RQ ring
-	 * subspans and the responder-resources array, round-tripped opaquely
-	 * into the RESTORE_QP UHW_IN tail. Each is a no-op when its byte
-	 * count is zero (drained) or the dumper didn't request the attr.
-	 */
-	err = rxe_query_emit_ring(attrs, RXE_IB_ATTR_QUERY_QP_RESP_SQ_IMAGE,
-				  qp->sq.queue, blob.sq_producer,
-				  blob.sq_consumer);
-	if (err)
-		return err;
-
-	if (qp->rq.queue && !qp->srq) {
-		err = rxe_query_emit_ring(attrs,
-					  RXE_IB_ATTR_QUERY_QP_RESP_RQ_IMAGE,
-					  qp->rq.queue, blob.rq_producer,
-					  blob.rq_consumer);
-		if (err)
-			return err;
-	}
-
-	err = rxe_query_emit_image(attrs, RXE_IB_ATTR_QUERY_QP_RESP_RES,
-				   qp->resp.resources, blob.res_image_bytes);
-	if (err || !mid)
-		return err;
-
-	rimg = kzalloc(blob.resp_image_bytes, GFP_KERNEL);
-	if (!rimg)
-		return -ENOMEM;
-	rimg->va = qp->resp.va;
-	rimg->offset = qp->resp.offset;
-	rimg->resid = qp->resp.resid;
-	rimg->length = qp->resp.length;
-	rimg->rkey = qp->resp.rkey;
-	rimg->drop_msg = qp->resp.drop_msg;
-	rimg->wqe_bytes = wqe_bytes;
-	if (wqe_bytes)
-		memcpy(rimg + 1, qp->resp.wqe, wqe_bytes);
-	err = rxe_query_emit_image(attrs, RXE_IB_ATTR_QUERY_QP_RESP_RESPONDER,
-				   rimg, blob.resp_image_bytes);
-	kfree(rimg);
-	return err;
+	qp->migration_state = blob;
+	qp->migration_uobject_handle = uobject->id;
+	qp->migration_captured = true;
+	return 0;
 }
 
 static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_CQ)(
@@ -370,6 +240,44 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_CQ)(
 	return 0;
 }
 
+static int rxe_query_emit_ring(struct uverbs_attr_bundle *attrs, u16 attr_id,
+			       const struct rxe_queue *q,
+			       u32 producer, u32 consumer)
+{
+	u32 count = (producer - consumer) & q->index_mask;
+	size_t bytes = (size_t)count << q->log2_elem_size;
+	int user_len, ret;
+	void *tmp;
+
+	if (!uverbs_attr_is_valid(attrs, attr_id) || bytes == 0)
+		return 0;
+
+	user_len = uverbs_attr_get_len(attrs, attr_id);
+	if (user_len < 0)
+		return 0;
+	if ((u32)user_len < bytes)
+		return -ENOSPC;
+
+	tmp = kvmalloc(bytes, GFP_KERNEL);
+	if (!tmp)
+		return -ENOMEM;
+
+	ret = queue_inflight_capture(q, producer, consumer, tmp, bytes);
+	if (ret >= 0)
+		ret = uverbs_copy_to(attrs, attr_id, tmp, bytes);
+
+	kvfree(tmp);
+	return ret;
+}
+
+/*
+ * QUERY_SRQ: a basic user SRQ's ring offset, size, limit and cursors, and
+ * optionally the receives posted but not yet consumed. The responder
+ * consumes WQEs and clears the limit under consumer_lock, so the snapshot
+ * is taken under it; the producer is the dumpee's, which is stopped. An
+ * SRQ-fed QP's responder may also hold a copy of one consumed WQE for a
+ * message still arriving; that copy belongs to the QP, not the SRQ.
+ */
 static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_SRQ)(
 	struct uverbs_attr_bundle *attrs)
 {
@@ -442,12 +350,6 @@ DECLARE_UVERBS_NAMED_METHOD(
 			    UVERBS_ATTR_MIN_SIZE(0),
 			    UA_OPTIONAL),
 	UVERBS_ATTR_PTR_OUT(RXE_IB_ATTR_QUERY_QP_RESP_RQ_IMAGE,
-			    UVERBS_ATTR_MIN_SIZE(0),
-			    UA_OPTIONAL),
-	UVERBS_ATTR_PTR_OUT(RXE_IB_ATTR_QUERY_QP_RESP_RES,
-			    UVERBS_ATTR_MIN_SIZE(0),
-			    UA_OPTIONAL),
-	UVERBS_ATTR_PTR_OUT(RXE_IB_ATTR_QUERY_QP_RESP_RESPONDER,
 			    UVERBS_ATTR_MIN_SIZE(0),
 			    UA_OPTIONAL));
 
