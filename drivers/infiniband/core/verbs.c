@@ -2179,6 +2179,20 @@ struct ib_ucontext *ib_cq_ucontext(const struct ib_cq *cq)
 }
 EXPORT_SYMBOL(ib_cq_ucontext);
 
+/**
+ * ib_srq_ucontext - Return the ucontext that owns a user-mode SRQ
+ * @srq: SRQ to inspect
+ *
+ * Return: The owning ucontext, or NULL for a kernel-mode SRQ.
+ */
+struct ib_ucontext *ib_srq_ucontext(const struct ib_srq *srq)
+{
+	if (!srq->uobject)
+		return NULL;
+	return srq->uobject->uevent.uobject.context;
+}
+EXPORT_SYMBOL(ib_srq_ucontext);
+
 int ib_close_qp(struct ib_qp *qp)
 {
 	struct ib_qp *real_qp;

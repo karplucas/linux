@@ -4331,6 +4331,7 @@ u64 ib_srq_user_handle(const struct ib_srq *srq);
  * `struct ib_cq.uobject` is private to the RDMA core.
  */
 struct ib_ucontext *ib_cq_ucontext(const struct ib_cq *cq);
+struct ib_ucontext *ib_srq_ucontext(const struct ib_srq *srq);
 
 /**
  * ib_destroy_qp - Destroys the specified QP.
