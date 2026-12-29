@@ -115,6 +115,9 @@ struct rxe_srq {
 	struct rxe_pd		*pd;
 	struct rxe_rq		rq;
 	u32			srq_num;
+	u32			migration_uobject_handle;
+	bool			migration_captured;
+	bool			restore_pending;
 
 	int			limit;
 	int			error;

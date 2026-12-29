@@ -624,6 +624,18 @@ int rxe_vhca_index_contexts(struct rxe_dev *rxe)
 				break;
 			continue;
 		}
+		if (record.type == RXE_VHCA_RECORD_SRQ) {
+			struct rxe_vhca_srq srq;
+
+			memcpy(&srq, record.payload, sizeof(srq));
+			err = rxe_vhca_stage_queue(rxe, context, &srq.queue,
+						   QUEUE_TYPE_FROM_CLIENT,
+						   sizeof(struct rxe_recv_wqe),
+						   RXE_MAX_WQE_SIZE, &remaining);
+			if (err)
+				break;
+			continue;
+		}
 		if (record.type == RXE_VHCA_RECORD_QP) {
 			struct rxe_vhca_qp qp;
 
@@ -758,6 +770,41 @@ int rxe_vhca_find_cq(void *data, size_t length, u32 ufile_id,
 	return err ?: -ENOENT;
 }
 
+int rxe_vhca_find_srq(void *data, size_t length, u32 ufile_id,
+		     u32 uobject_handle, struct rxe_vhca_srq *srq)
+{
+	struct rxe_vhca_context_header context;
+	struct rxe_vhca_record record;
+	struct rxe_vhca_reader reader;
+	u32 remaining = 0;
+	bool match = false;
+	int err;
+
+	err = rxe_vhca_reader_init(&reader, data, length);
+	if (err)
+		return err;
+
+	while ((err = rxe_vhca_read_record(&reader, &record)) > 0) {
+		if (record.type == RXE_VHCA_RECORD_CONTEXT) {
+			if (record.length != sizeof(context))
+				return -EBADMSG;
+			memcpy(&context, record.payload, sizeof(context));
+			remaining = le32_to_cpu(context.srq_count);
+			match = le32_to_cpu(context.ufile_id) == ufile_id;
+			continue;
+		}
+		if (record.type != RXE_VHCA_RECORD_SRQ || !remaining ||
+		    record.length != sizeof(*srq))
+			continue;
+		remaining--;
+		memcpy(srq, record.payload, sizeof(*srq));
+		if (match && le32_to_cpu(srq->uobject_handle) == uobject_handle)
+			return 0;
+	}
+
+	return err ?: -ENOENT;
+}
+
 int rxe_vhca_find_qp(void *data, size_t length, u32 ufile_id,
 		     u32 uobject_handle, struct rxe_restore_qp_req *state,
 		     struct resp_res **resources,
@@ -793,6 +840,8 @@ int rxe_vhca_find_qp(void *data, size_t length, u32 ufile_id,
 			cqs--;
 			continue;
 		}
+		if (record.type == RXE_VHCA_RECORD_SRQ)
+			continue;
 		if (record.type != RXE_VHCA_RECORD_QP || cqs || !qps ||
 		    record.length != sizeof(qp))
 			return -EBADMSG;
@@ -867,17 +916,20 @@ int rxe_vhca_validate_contexts(const void *data, size_t length)
 	struct xarray context_ids;
 	struct xarray cq_ids;
 	struct xarray qp_ids;
+	struct xarray srq_ids;
 	unsigned long *resource_slots = NULL;
 	u32 resource_slot_count = 0;
 	u32 context_count = 0;
 	u32 cq_count = 0;
 	u32 qp_count = 0;
+	u32 srq_count = 0;
 	u32 resource_count = 0;
 	int err;
 
 	xa_init(&context_ids);
 	xa_init(&cq_ids);
 	xa_init(&qp_ids);
+	xa_init(&srq_ids);
 
 	err = rxe_vhca_reader_init(&reader, data, length);
 	if (err)
@@ -915,7 +967,7 @@ int rxe_vhca_validate_contexts(const void *data, size_t length)
 		if (record.type == RXE_VHCA_RECORD_QP) {
 			struct rxe_vhca_qp qp;
 
-			if (cq_count || !qp_count || resource_count || record.flags ||
+			if (cq_count || srq_count || !qp_count || resource_count || record.flags ||
 			    record.length != sizeof(qp))
 				goto bad_image;
 			memcpy(&qp, record.payload, sizeof(qp));
@@ -968,13 +1020,31 @@ int rxe_vhca_validate_contexts(const void *data, size_t length)
 			cq_count--;
 			continue;
 		}
+		if (record.type == RXE_VHCA_RECORD_SRQ) {
+			struct rxe_vhca_srq srq;
+
+			if (cq_count || resource_count || !srq_count || record.flags ||
+			    record.length != sizeof(srq))
+				goto bad_image;
+			memcpy(&srq, record.payload, sizeof(srq));
+			err = xa_insert(&srq_ids, le32_to_cpu(srq.uobject_handle),
+					XA_ZERO_ENTRY, GFP_KERNEL);
+			if (err) {
+				err = err == -EBUSY ? -EBADMSG : err;
+				goto out;
+			}
+			if (le32_to_cpu(srq.limit) > le32_to_cpu(srq.queue.index_mask))
+				goto bad_image;
+			srq_count--;
+			continue;
+		}
 		if (record.type != RXE_VHCA_RECORD_CONTEXT || record.flags ||
-		    record.length != sizeof(context) || cq_count || qp_count ||
+		    record.length != sizeof(context) || cq_count || srq_count || qp_count ||
 		    resource_count)
 			goto bad_image;
 		memcpy(&context, record.payload, sizeof(context));
 		ufile_id = le32_to_cpu(context.ufile_id);
-		if (!ufile_id || le32_to_cpu(context.reserved))
+		if (!ufile_id)
 			goto bad_image;
 		err = xa_insert(&context_ids, ufile_id, XA_ZERO_ENTRY,
 				GFP_KERNEL);
@@ -984,13 +1054,15 @@ int rxe_vhca_validate_contexts(const void *data, size_t length)
 		}
 		xa_destroy(&cq_ids);
 		xa_destroy(&qp_ids);
+		xa_destroy(&srq_ids);
 		cq_count = le32_to_cpu(context.cq_count);
 		qp_count = le32_to_cpu(context.qp_count);
+		srq_count = le32_to_cpu(context.srq_count);
 		context_count++;
 	}
 	if (err)
 		goto out;
-	if (cq_count || qp_count || resource_count)
+	if (cq_count || srq_count || qp_count || resource_count)
 		goto bad_image;
 	err = context_count ? 0 : -ENODATA;
 	goto out;
@@ -1001,6 +1073,7 @@ out:
 	bitmap_free(resource_slots);
 	xa_destroy(&qp_ids);
 	xa_destroy(&cq_ids);
+	xa_destroy(&srq_ids);
 	xa_destroy(&context_ids);
 	return err;
 }

@@ -7,6 +7,7 @@
 #include <linux/vmalloc.h>
 #include "rxe.h"
 #include "rxe_queue.h"
+#include "rxe_vhca.h"
 
 int rxe_srq_chk_init(struct rxe_dev *rxe, struct ib_srq_init_attr *init)
 {
@@ -63,6 +64,15 @@ int rxe_srq_from_init(struct rxe_dev *rxe, struct rxe_srq *srq,
 	spin_lock_init(&srq->rq.producer_lock);
 	spin_lock_init(&srq->rq.consumer_lock);
 
+	if (forced_vm_pgoff && !uresp) {
+		q = rxe_vhca_get_queue(ib_srq_ucontext(&srq->ibsrq),
+				      forced_vm_pgoff, &srq->rq.max_wr,
+				      wqe_size, QUEUE_TYPE_FROM_CLIENT);
+		if (!q)
+			return -EINVAL;
+		goto success;
+	}
+
 	q = rxe_queue_init(rxe, &srq->rq.max_wr, wqe_size,
 			   QUEUE_TYPE_FROM_CLIENT);
 	if (!q) {
@@ -86,6 +96,7 @@ int rxe_srq_from_init(struct rxe_dev *rxe, struct rxe_srq *srq,
 		}
 	}
 
+success:
 	srq->rq.queue = q;
 	init->attr.max_wr = srq->rq.max_wr;
 

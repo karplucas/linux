@@ -64,6 +64,8 @@ enum rxe_ib_query_srq_attrs {
 	 * rxe_restore_srq_req::wqe_image_bytes. Absent for an empty SRQ.
 	 */
 	RXE_IB_ATTR_QUERY_SRQ_RESP_WQE_IMAGE,
+	/* Request staging in SAVE/LOAD_VHCA and return the mmap length. */
+	RXE_IB_ATTR_QUERY_SRQ_RESP_QUEUE_SIZE,
 };
 
 #endif

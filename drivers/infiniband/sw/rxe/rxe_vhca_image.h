@@ -11,6 +11,7 @@ enum rxe_vhca_record_type {
 	RXE_VHCA_RECORD_CQ,
 	RXE_VHCA_RECORD_QP,
 	RXE_VHCA_RECORD_RESP_RESOURCE,
+	RXE_VHCA_RECORD_SRQ,
 };
 
 struct rxe_vhca_image_header {
@@ -27,7 +28,7 @@ struct rxe_vhca_context_header {
 	__le32 ufile_id;
 	__le32 cq_count;
 	__le32 qp_count;
-	__le32 reserved;
+	__le32 srq_count;
 };
 
 /* Offsets are bytes. A zero RQ descriptor identifies an SRQ-backed QP. */
@@ -43,6 +44,12 @@ struct rxe_vhca_cq {
 	struct rxe_vhca_queue queue;
 	__le32 uobject_handle;
 	__le32 notify;
+};
+
+struct rxe_vhca_srq {
+	struct rxe_vhca_queue queue;
+	__le32 uobject_handle;
+	__le32 limit;
 };
 
 struct rxe_vhca_qp_header {

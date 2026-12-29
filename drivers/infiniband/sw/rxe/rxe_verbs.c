@@ -500,6 +500,7 @@ static int rxe_create_srq(struct ib_srq *ibsrq, struct ib_srq_init_attr *init,
 		goto err_cleanup;
 	}
 
+	rxe_finalize(srq);
 	return 0;
 
 err_cleanup:
@@ -1504,13 +1505,13 @@ err_out:
 }
 
 /*
- * CRIU restore of a basic user SRQ. The UHW is the struct
- * rxe_restore_srq_req that RXE_IB_METHOD_QUERY_SRQ emitted, followed by its
- * wqe_image_bytes of WQE image. CRIU remaps the SRQ ring rather than
- * writing it back, so build the ring again at the source's mmap offset,
- * write the receives still posted back to their slots and seed the
- * cursors. The limit is core's, the source's srq->limit at dump. The SRQ
- * number is a new pool index, which only XRC would expose.
+ * Restore a basic user SRQ. The vHCA path adopts the queue backing that
+ * LOAD_VHCA staged and CRIU populated. RESUME_VHCA imports its consumer
+ * index before enabling dependent QPs.
+ *
+ * The legacy path takes rxe_restore_srq_req and its WQE image in UHW_IN,
+ * allocates a ring at the saved offset and returns the mmap information
+ * in UHW_OUT.
  */
 static int rxe_restore_srq(struct ib_srq *ibsrq, u32 target_handle,
 			   struct ib_srq_init_attr *init,
@@ -1522,10 +1523,32 @@ static int rxe_restore_srq(struct ib_srq *ibsrq, u32 target_handle,
 	struct rxe_restore_srq_req req = {};
 	const size_t hdr = sizeof(req);
 	void *buf = NULL;
+	struct ib_ucontext *ucontext = ib_srq_ucontext(ibsrq);
+	bool staged = !udata->inlen && !udata->outlen;
 	int err, cleanup_err;
 
 	if (init->srq_type != IB_SRQT_BASIC)
 		return -EOPNOTSUPP;
+	if (staged) {
+		struct rxe_vhca_srq image;
+		struct rxe_ucontext *uc = to_ruc(ucontext);
+
+		if (READ_ONCE(uc->restore_finalized))
+			return -EBUSY;
+		mutex_lock(&rxe->vhca_lock);
+		err = rxe_vhca_find_srq(rxe->vhca_image, rxe->vhca_image_length,
+				       uc->migration_ufile_id, target_handle,
+				       &image);
+		mutex_unlock(&rxe->vhca_lock);
+		if (err)
+			return err;
+		req.vm_pgoff = le64_to_cpu(image.queue.offset);
+		req.limit = le32_to_cpu(image.limit);
+		if (req.limit > init->attr.max_wr)
+			return -EINVAL;
+		init->attr.srq_limit = req.limit;
+		goto check_init;
+	}
 	if (udata->outlen < sizeof(struct rxe_create_srq_resp) ||
 	    udata->inlen < hdr)
 		return -EINVAL;
@@ -1539,11 +1562,12 @@ static int rxe_restore_srq(struct ib_srq *ibsrq, u32 target_handle,
 	    req.limit != init->attr.srq_limit)
 		return -EINVAL;
 
+check_init:
 	err = rxe_srq_chk_init(rxe, init);
 	if (err)
 		return err;
 
-	if (req.wqe_image_bytes) {
+	if (!staged && req.wqe_image_bytes) {
 		buf = kvmalloc(udata->inlen, GFP_KERNEL);
 		if (!buf)
 			return -ENOMEM;
@@ -1552,7 +1576,6 @@ static int rxe_restore_srq(struct ib_srq *ibsrq, u32 target_handle,
 			goto err_free;
 	}
 
-	(void)target_handle;
 
 	err = rxe_add_to_pool(&rxe->srq_pool, srq);
 	if (err)
@@ -1560,10 +1583,18 @@ static int rxe_restore_srq(struct ib_srq *ibsrq, u32 target_handle,
 	rxe_get(pd);
 	srq->pd = pd;
 
-	err = rxe_srq_from_init(rxe, srq, init, udata, udata->outbuf,
+	err = rxe_srq_from_init(rxe, srq, init, udata,
+				staged ? NULL : udata->outbuf,
 				req.vm_pgoff);
 	if (err)
 		goto err_cleanup;
+
+	if (staged) {
+		srq->restore_pending = true;
+		rxe_finalize(srq);
+		rxe_queue_mark_adopted(srq->rq.queue);
+		return 0;
+	}
 
 	/* rxe_queue_init() rounds up; a source ring always comes back whole. */
 	if (init->attr.max_wr != req.max_wr ||
@@ -1590,6 +1621,7 @@ static int rxe_restore_srq(struct ib_srq *ibsrq, u32 target_handle,
 		    req.max_wr, req.max_sge, req.limit,
 		    (unsigned long long)req.vm_pgoff, req.producer,
 		    req.consumer);
+	rxe_finalize(srq);
 	return 0;
 
 err_cleanup:

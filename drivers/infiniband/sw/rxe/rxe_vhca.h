@@ -116,6 +116,8 @@ void rxe_vhca_unbind_context(struct rxe_dev *rxe, u32 ufile_id);
 bool rxe_vhca_ready(struct rxe_dev *rxe);
 int rxe_vhca_find_cq(void *data, size_t length, u32 ufile_id,
 		     u32 uobject_handle, struct rxe_vhca_cq *cq);
+int rxe_vhca_find_srq(void *data, size_t length, u32 ufile_id,
+		     u32 uobject_handle, struct rxe_vhca_srq *srq);
 int rxe_vhca_find_qp(void *data, size_t length, u32 ufile_id,
 		     u32 uobject_handle, struct rxe_restore_qp_req *state,
 		     struct resp_res **resources,

@@ -128,10 +128,10 @@ static int rxe_vhca_build_context_image(struct rxe_dev *rxe, void **data, size_t
 	struct rxe_pool_elem *elem;
 	unsigned long index = 0;
 	size_t image_length;
-	size_t cq_image_length;
+	size_t cq_image_length, srq_image_length;
 	size_t qp_image_length = 0;
 	u32 context_count = 0;
-	u32 cq_count = 0;
+	u32 cq_count = 0, srq_count = 0;
 	void *image;
 	int err;
 
@@ -169,6 +169,18 @@ static int rxe_vhca_build_context_image(struct rxe_dev *rxe, void **data, size_t
 					goto out_rcu;
 				}
 				cq_count++;
+			}
+		}
+		{
+			struct rxe_pool_elem *srq_elem;
+			unsigned long srq_index;
+
+			xa_for_each(&rxe->srq_pool.xa, srq_index, srq_elem) {
+				struct rxe_srq *srq = srq_elem->obj;
+
+				if (ib_srq_ucontext(&srq->ibsrq) == &uc->ibuc &&
+				    srq->migration_captured)
+					srq_count++;
 			}
 		}
 		{
@@ -223,6 +235,10 @@ static int rxe_vhca_build_context_image(struct rxe_dev *rxe, void **data, size_t
 	    check_add_overflow(image_length,
 			       sizeof(struct rxe_vhca_image_header),
 			       &image_length) ||
+	    check_mul_overflow((size_t)srq_count,
+			       sizeof(struct rxe_vhca_record_header) +
+			       sizeof(struct rxe_vhca_srq), &srq_image_length) ||
+	    check_add_overflow(image_length, srq_image_length, &image_length) ||
 	    check_add_overflow(image_length, cq_image_length, &image_length) ||
 	    check_add_overflow(image_length, qp_image_length, &image_length)) {
 		err = -EOVERFLOW;
@@ -251,6 +267,9 @@ static int rxe_vhca_build_context_image(struct rxe_dev *rxe, void **data, size_t
 		struct rxe_pool_elem *qp_elem;
 		unsigned long qp_index = 0;
 		u32 uc_qp_count = 0;
+		struct rxe_pool_elem *srq_elem;
+		unsigned long srq_index;
+		u32 uc_srq_count = 0;
 
 		for (cq_elem = xa_find(&rxe->cq_pool.xa, &cq_index, ULONG_MAX,
 				       XA_PRESENT);
@@ -275,6 +294,15 @@ static int rxe_vhca_build_context_image(struct rxe_dev *rxe, void **data, size_t
 				uc_qp_count++;
 		}
 
+		xa_for_each(&rxe->srq_pool.xa, srq_index, srq_elem) {
+			struct rxe_srq *srq = srq_elem->obj;
+
+			if (ib_srq_ucontext(&srq->ibsrq) == &uc->ibuc &&
+			    srq->migration_captured)
+				uc_srq_count++;
+		}
+
+		context.srq_count = cpu_to_le32(uc_srq_count);
 		context.ufile_id = cpu_to_le32(uc->migration_ufile_id);
 		context.cq_count = cpu_to_le32(uc_cq_count);
 		context.qp_count = cpu_to_le32(uc_qp_count);
@@ -304,6 +332,24 @@ static int rxe_vhca_build_context_image(struct rxe_dev *rxe, void **data, size_t
 			err = rxe_vhca_write_record(&writer, RXE_VHCA_RECORD_CQ,
 						    0, &image_cq,
 						    sizeof(image_cq));
+			if (err)
+				goto out_free_rcu;
+		}
+
+		xa_for_each(&rxe->srq_pool.xa, srq_index, srq_elem) {
+			struct rxe_vhca_srq image_srq = {};
+			struct rxe_srq *srq = srq_elem->obj;
+
+			if (ib_srq_ucontext(&srq->ibsrq) != &uc->ibuc ||
+			    !srq->migration_captured)
+				continue;
+			image_srq.uobject_handle = cpu_to_le32(srq->migration_uobject_handle);
+			spin_lock_irq(&srq->rq.consumer_lock);
+			rxe_snapshot_queue(&image_srq.queue, srq->rq.queue);
+			image_srq.limit = cpu_to_le32(srq->limit);
+			spin_unlock_irq(&srq->rq.consumer_lock);
+			err = rxe_vhca_write_record(&writer, RXE_VHCA_RECORD_SRQ, 0,
+						    &image_srq, sizeof(image_srq));
 			if (err)
 				goto out_free_rcu;
 		}
@@ -836,6 +882,37 @@ static int rxe_resume_vhca_cqs(struct rxe_dev *rxe)
 	return 0;
 }
 
+static int rxe_resume_vhca_srqs(struct rxe_dev *rxe)
+{
+	struct rxe_pool_elem *elem;
+	unsigned long index;
+	int err = 0;
+
+	rcu_read_lock();
+	xa_for_each(&rxe->srq_pool.xa, index, elem) {
+		struct rxe_srq *srq = elem->obj;
+		unsigned long flags;
+
+		if (!kref_get_unless_zero(&elem->ref_cnt))
+			continue;
+		rcu_read_unlock();
+
+		if (srq->restore_pending) {
+			spin_lock_irqsave(&srq->rq.consumer_lock, flags);
+			err = rxe_queue_sync_for_restore(srq->rq.queue);
+			if (!err)
+				srq->restore_pending = false;
+			spin_unlock_irqrestore(&srq->rq.consumer_lock, flags);
+		}
+		rxe_put(srq);
+		if (err)
+			return err;
+		rcu_read_lock();
+	}
+	rcu_read_unlock();
+	return 0;
+}
+
 static int rxe_resume_vhca_qps(struct rxe_dev *rxe)
 {
 	struct rxe_pool *pool = &rxe->qp_pool;
@@ -947,6 +1024,8 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_RESUME_VHCA)(struct uverbs_attr_bundle *
 		return -ENODATA;
 	}
 	err = rxe_resume_vhca_cqs(rxe);
+	if (!err)
+		err = rxe_resume_vhca_srqs(rxe);
 	if (!err)
 		err = rxe_resume_vhca_qps(rxe);
 	if (err) {
@@ -1135,6 +1214,19 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_SRQ)(
 	if (err)
 		return err;
 
+	if (uverbs_attr_is_valid(attrs, RXE_IB_ATTR_QUERY_SRQ_RESP_QUEUE_SIZE)) {
+		struct ib_uobject *uobject;
+		u32 queue_size = q->ip->info.size;
+
+		err = uverbs_copy_to(attrs, RXE_IB_ATTR_QUERY_SRQ_RESP_QUEUE_SIZE,
+				     &queue_size, sizeof(queue_size));
+		if (err)
+			return err;
+		uobject = uverbs_attr_get_uobject(attrs, RXE_IB_ATTR_QUERY_SRQ_HANDLE);
+		srq->migration_uobject_handle = uobject->id;
+		srq->migration_captured = true;
+	}
+
 	return rxe_query_emit_ring(attrs, RXE_IB_ATTR_QUERY_SRQ_RESP_WQE_IMAGE,
 				   q, blob.producer, blob.consumer);
 }
@@ -1213,6 +1305,9 @@ DECLARE_UVERBS_NAMED_METHOD(
 			    UA_MANDATORY),
 	UVERBS_ATTR_PTR_OUT(RXE_IB_ATTR_QUERY_SRQ_RESP_WQE_IMAGE,
 			    UVERBS_ATTR_MIN_SIZE(0),
+			    UA_OPTIONAL),
+	UVERBS_ATTR_PTR_OUT(RXE_IB_ATTR_QUERY_SRQ_RESP_QUEUE_SIZE,
+			    UVERBS_ATTR_TYPE(u32),
 			    UA_OPTIONAL));
 
 DECLARE_UVERBS_GLOBAL_METHODS(
