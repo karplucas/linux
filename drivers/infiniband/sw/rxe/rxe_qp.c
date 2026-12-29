@@ -156,32 +156,16 @@ err1:
 	return -EINVAL;
 }
 
-static int alloc_rd_atomic_resources(struct rxe_qp *qp, unsigned int n)
+/* The caller has stopped the responder or has not yet published the QP. */
+static void set_rd_atomic_resources(struct rxe_qp *qp,
+				    struct resp_res *resources, unsigned int n)
 {
+	kfree(qp->resp.resources);
+	qp->resp.resources = resources;
+	qp->resp.res = NULL;
 	qp->resp.res_head = 0;
 	qp->resp.res_tail = 0;
-	qp->resp.resources = kzalloc_objs(struct resp_res, n);
-
-	if (!qp->resp.resources)
-		return -ENOMEM;
-
-	return 0;
-}
-
-static void free_rd_atomic_resources(struct rxe_qp *qp)
-{
-	if (qp->resp.resources) {
-		int i;
-
-		for (i = 0; i < qp->attr.max_dest_rd_atomic; i++) {
-			struct resp_res *res = &qp->resp.resources[i];
-
-			free_rd_atomic_resource(res);
-		}
-		kfree(qp->resp.resources);
-		qp->resp.resources = NULL;
-		qp->resp.res = NULL;
-	}
+	qp->attr.max_dest_rd_atomic = n;
 }
 
 void free_rd_atomic_resource(struct resp_res *res)
@@ -194,6 +178,7 @@ static void cleanup_rd_atomic_resources(struct rxe_qp *qp)
 	int i;
 	struct resp_res *res;
 
+	qp->resp.res = NULL;
 	if (qp->resp.resources) {
 		for (i = 0; i < qp->attr.max_dest_rd_atomic; i++) {
 			res = &qp->resp.resources[i];
@@ -516,8 +501,15 @@ int rxe_qp_restore_wire_state(struct rxe_qp *qp,
 			      const struct rxe_restore_qp_req *req,
 			      enum ib_qp_state state)
 {
+	struct resp_res *resources = NULL;
 	unsigned long flags;
-	int err;
+
+	if (req->max_dest_rd_atomic) {
+		resources = kzalloc_objs(*resources, req->max_dest_rd_atomic);
+		if (!resources)
+			return -ENOMEM;
+	}
+	set_rd_atomic_resources(qp, resources, req->max_dest_rd_atomic);
 
 	/* address path + transport attrs (mirrors rxe_qp_from_attr) */
 	memcpy(&qp->pri_av, &req->av, sizeof(qp->pri_av));
@@ -549,13 +541,6 @@ int rxe_qp_restore_wire_state(struct rxe_qp *qp,
 
 	qp->attr.max_rd_atomic	 = req->max_rd_atomic;
 	atomic_set(&qp->req.rd_atomic, req->max_rd_atomic);
-
-	if (req->max_dest_rd_atomic) {
-		qp->attr.max_dest_rd_atomic = req->max_dest_rd_atomic;
-		err = alloc_rd_atomic_resources(qp, req->max_dest_rd_atomic);
-		if (err)
-			return err;
-	}
 
 	qp->attr.sq_psn		 = req->sq_psn & BTH_PSN_MASK;
 	qp->attr.rq_psn		 = req->rq_psn & BTH_PSN_MASK;
@@ -1123,7 +1108,16 @@ static const char *const qps2str[] = {
 int rxe_qp_from_attr(struct rxe_qp *qp, struct ib_qp_attr *attr, int mask,
 		     struct ib_udata *udata)
 {
+	struct resp_res *resources = NULL;
+	unsigned int max_dest_rd_atomic = 0;
 	int err;
+
+	if ((mask & IB_QP_MAX_DEST_RD_ATOMIC) && attr->max_dest_rd_atomic) {
+		max_dest_rd_atomic = roundup_pow_of_two(attr->max_dest_rd_atomic);
+		resources = kzalloc_objs(*resources, max_dest_rd_atomic);
+		if (!resources)
+			return -ENOMEM;
+	}
 
 	if (mask & IB_QP_CUR_STATE)
 		qp->attr.cur_qp_state = attr->qp_state;
@@ -1140,8 +1134,10 @@ int rxe_qp_from_attr(struct rxe_qp *qp, struct ib_qp_attr *attr, int mask,
 		}
 		spin_unlock_irqrestore(&qp->state_lock, flags);
 
-		if (err)
+		if (err) {
+			kfree(resources);
 			return err;
+		}
 
 		switch (attr->qp_state) {
 		case IB_QPS_RESET:
@@ -1167,27 +1163,9 @@ int rxe_qp_from_attr(struct rxe_qp *qp, struct ib_qp_attr *attr, int mask,
 	}
 
 	if (mask & IB_QP_MAX_DEST_RD_ATOMIC) {
-		int max_dest_rd_atomic = attr->max_dest_rd_atomic ?
-			roundup_pow_of_two(attr->max_dest_rd_atomic) : 0;
-
-		qp->attr.max_dest_rd_atomic = max_dest_rd_atomic;
-
-		/*
-		 * Not gated by IB_QP_STATE, so the responder task is live.
-		 * Quiesce recv_task like rxe_qp_reset() before swapping the
-		 * rd_atomic array, so rxe_receiver() cannot race the free/
-		 * realloc.
-		 */
+		/* Stop the responder before changing the array and its depth. */
 		rxe_disable_task(&qp->recv_task);
-		free_rd_atomic_resources(qp);
-		err = alloc_rd_atomic_resources(qp, max_dest_rd_atomic);
-		/*
-		 * On ENOMEM leave recv_task quiesced: qp->resp.resources is
-		 * NULL and rxe_prepare_res()/find_resource() would deref it.
-		 * Re-enable only after a fresh array is installed.
-		 */
-		if (err)
-			return err;
+		set_rd_atomic_resources(qp, resources, max_dest_rd_atomic);
 		rxe_enable_task(&qp->recv_task);
 	}
 
@@ -1383,7 +1361,7 @@ static void rxe_qp_do_cleanup(struct work_struct *work)
 	if (qp->resp.mr)
 		rxe_put(qp->resp.mr);
 
-	free_rd_atomic_resources(qp);
+	kfree(qp->resp.resources);
 
 	if (qp->sk) {
 		if (qp_type(qp) == IB_QPT_RC)

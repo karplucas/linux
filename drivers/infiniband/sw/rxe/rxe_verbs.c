@@ -878,16 +878,25 @@ static int rxe_modify_qp(struct ib_qp *ibqp, struct ib_qp_attr *attr,
 		goto err_out;
 	}
 
+	/* Keep migration's parked user QPs and their transport state stable. */
+	if (qp->is_user) {
+		mutex_lock(&rxe->vhca_lock);
+		if (qp->dp_frozen) {
+			err = -EBUSY;
+			goto unlock;
+		}
+	}
+
 	err = rxe_qp_chk_attr(rxe, qp, attr, mask);
 	if (err) {
 		rxe_dbg_qp(qp, "bad mask/attr, err = %d\n", err);
-		goto err_out;
+		goto unlock;
 	}
 
 	err = rxe_qp_from_attr(qp, attr, mask, udata);
 	if (err) {
 		rxe_dbg_qp(qp, "modify qp failed, err = %d\n", err);
-		goto err_out;
+		goto unlock;
 	}
 
 	if ((mask & IB_QP_AV) && (attr->ah_attr.ah_flags & IB_AH_GRH))
@@ -895,7 +904,11 @@ static int rxe_modify_qp(struct ib_qp *ibqp, struct ib_qp_attr *attr,
 						  qp->ibqp.qp_num,
 						  qp->attr.dest_qp_num);
 
-	return 0;
+unlock:
+	if (qp->is_user)
+		mutex_unlock(&rxe->vhca_lock);
+	if (!err)
+		return 0;
 
 err_out:
 	rxe_err_qp(qp, "returned err = %d\n", err);

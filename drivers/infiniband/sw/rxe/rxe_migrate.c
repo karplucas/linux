@@ -41,6 +41,17 @@ struct rxe_vhca_stream {
 	bool committed;
 };
 
+bool rxe_vhca_qp_can_snapshot(const struct rxe_qp *qp)
+{
+	/*
+	 * The image carries replay slots, but not an active resource or its
+	 * request packet. A failed READ reply can leave the active slot set
+	 * after the task drains.
+	 */
+	return qp->dp_frozen && !qp->resp.res &&
+	       (!qp->attr.max_dest_rd_atomic || qp->resp.resources);
+}
+
 static int rxe_snapshot_receive(struct rxe_vhca_recv *recv, struct rxe_qp *qp)
 {
 	const struct rxe_recv_wqe *wqe = qp->resp.wqe;
@@ -367,6 +378,11 @@ static int rxe_vhca_build_context_image(struct rxe_dev *rxe, void **data, size_t
 			if (ib_qp_ucontext(&qp->ibqp) != &uc->ibuc ||
 			    !qp->migration_captured)
 				continue;
+
+			if (!rxe_vhca_qp_can_snapshot(qp)) {
+				err = -EAGAIN;
+				goto out_free_rcu;
+			}
 			image_qp.header.uobject_handle =
 				cpu_to_le32(qp->migration_uobject_handle);
 			image_qp.header.resp_resource_count =

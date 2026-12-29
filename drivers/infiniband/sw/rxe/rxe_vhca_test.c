@@ -447,7 +447,77 @@ static void rxe_vhca_partial_send_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, qp->resp.wqe->dma.resid, 1024U);
 }
 
+static void rxe_qp_free_test_resources(void *data)
+{
+	struct rxe_qp *qp = data;
+
+	kfree(qp->resp.resources);
+}
+
+static void rxe_qp_resp_resource_resize_test(struct kunit *test)
+{
+	struct ib_qp_attr attr = { .max_dest_rd_atomic = 1 };
+	struct rxe_qp *qp;
+	int mask = IB_QP_MAX_DEST_RD_ATOMIC;
+
+	qp = kunit_kzalloc(test, sizeof(*qp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, qp);
+	kref_init(&qp->elem.ref_cnt);
+	KUNIT_ASSERT_EQ(test, rxe_init_task(&qp->recv_task, qp, rxe_receiver), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			rxe_qp_free_test_resources, qp), 0);
+
+	KUNIT_ASSERT_EQ(test, rxe_qp_from_attr(qp, &attr, mask, NULL), 0);
+	KUNIT_ASSERT_NOT_NULL(test, qp->resp.resources);
+	qp->resp.res = &qp->resp.resources[0];
+	qp->resp.res->type = RXE_READ_MASK;
+
+	attr.max_dest_rd_atomic = 5;
+	KUNIT_ASSERT_EQ(test, rxe_qp_from_attr(qp, &attr, mask, NULL), 0);
+	KUNIT_ASSERT_NOT_NULL(test, qp->resp.resources);
+	KUNIT_EXPECT_EQ(test, qp->attr.max_dest_rd_atomic, 8U);
+	KUNIT_EXPECT_PTR_EQ(test, qp->resp.res, NULL);
+	KUNIT_EXPECT_EQ(test, qp->resp.res_head, 0U);
+	KUNIT_EXPECT_EQ(test, qp->resp.res_tail, 0U);
+	KUNIT_EXPECT_EQ(test, qp->resp.resources[7].type, 0);
+
+	attr.max_dest_rd_atomic = 0;
+	KUNIT_ASSERT_EQ(test, rxe_qp_from_attr(qp, &attr, mask, NULL), 0);
+	KUNIT_EXPECT_EQ(test, qp->attr.max_dest_rd_atomic, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, qp->resp.resources, NULL);
+}
+
+static void rxe_vhca_resp_snapshot_test(struct kunit *test)
+{
+	struct resp_res resource = { .type = RXE_READ_MASK };
+	struct rxe_qp *qp;
+
+	qp = kunit_kzalloc(test, sizeof(*qp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, qp);
+	KUNIT_EXPECT_FALSE(test, rxe_vhca_qp_can_snapshot(qp));
+
+	qp->dp_frozen = true;
+	qp->attr.max_dest_rd_atomic = 1;
+	KUNIT_EXPECT_FALSE(test, rxe_vhca_qp_can_snapshot(qp));
+
+	qp->resp.resources = &resource;
+	qp->resp.res = &resource;
+	KUNIT_EXPECT_FALSE(test, rxe_vhca_qp_can_snapshot(qp));
+
+	qp->resp.res = NULL;
+	KUNIT_EXPECT_TRUE(test, rxe_vhca_qp_can_snapshot(qp));
+
+	qp->attr.max_dest_rd_atomic = 0;
+	qp->resp.resources = NULL;
+	qp->resp.opcode = IB_OPCODE_RC_RDMA_WRITE_FIRST;
+	qp->resp.length = 2048;
+	qp->resp.resid = 1024;
+	KUNIT_EXPECT_TRUE(test, rxe_vhca_qp_can_snapshot(qp));
+}
+
 static struct kunit_case rxe_vhca_test_cases[] = {
+	KUNIT_CASE(rxe_vhca_resp_snapshot_test),
+	KUNIT_CASE(rxe_qp_resp_resource_resize_test),
 	KUNIT_CASE(rxe_vhca_partial_send_test),
 	KUNIT_CASE(rxe_vhca_queue_adoption_test),
 	KUNIT_CASE(rxe_vhca_record_roundtrip_test),

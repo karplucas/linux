@@ -99,6 +99,7 @@ struct rxe_dev;
 struct rxe_ucontext;
 struct rxe_qp;
 
+bool rxe_vhca_qp_can_snapshot(const struct rxe_qp *qp);
 int rxe_restore_receive(struct rxe_qp *qp, const struct rxe_vhca_recv *recv);
 int rxe_vhca_writer_init(struct rxe_vhca_writer *writer, void *data,
 			 size_t capacity);
