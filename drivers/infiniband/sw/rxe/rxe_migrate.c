@@ -11,6 +11,7 @@
  * UVERBS_METHOD_RESTORE_QP and UVERBS_METHOD_RESTORE_CQ.
  */
 
+#include <linux/fs.h>
 #include <rdma/uverbs_ioctl.h>
 #include <rdma/uverbs_std_types.h>
 #include <rdma/uverbs_types.h>
@@ -702,6 +703,75 @@ static int rxe_vhca_bind_preloaded_contexts(struct rxe_dev *rxe)
 	return err;
 }
 
+static int rxe_vhca_install_image(struct rxe_dev *rxe, void *data, size_t length)
+{
+	int err;
+
+	err = rxe_vhca_validate_contexts(data, length);
+	if (err)
+		return err;
+
+	mutex_lock(&rxe->vhca_lock);
+	if (rxe->vhca_image) {
+		err = -EBUSY;
+		goto out;
+	}
+
+	rxe->vhca_image = data;
+	rxe->vhca_image_length = length;
+	err = rxe_vhca_index_contexts(rxe);
+	if (!err)
+		err = rxe_vhca_bind_preloaded_contexts(rxe);
+	if (err) {
+		rxe_vhca_clear_contexts(rxe);
+		rxe->vhca_image = NULL;
+		rxe->vhca_image_length = 0;
+	}
+out:
+	mutex_unlock(&rxe->vhca_lock);
+	return err;
+}
+
+int rxe_vhca_load_file(struct rxe_dev *rxe, struct file *image)
+{
+	loff_t length, pos = 0;
+	void *data;
+	ssize_t n;
+	int err;
+
+	if (!(image->f_mode & FMODE_READ))
+		return -EBADF;
+	if (!S_ISREG(file_inode(image)->i_mode))
+		return -EINVAL;
+	length = i_size_read(file_inode(image));
+	if (length < (loff_t)sizeof(struct rxe_vhca_image_header))
+		return -ENODATA;
+	if (length > RXE_VHCA_MAX_IMAGE_LENGTH)
+		return -E2BIG;
+
+	data = kvmalloc(length, GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+	while (pos < length) {
+		n = kernel_read(image, data + pos, length - pos, &pos);
+		if (n <= 0) {
+			err = n ? n : -ENODATA;
+			goto free_data;
+		}
+	}
+	if (length != i_size_read(file_inode(image))) {
+		err = -EIO;
+		goto free_data;
+	}
+
+	err = rxe_vhca_install_image(rxe, data, length);
+	if (!err)
+		return 0;
+free_data:
+	kvfree(data);
+	return err;
+}
+
 static int
 UVERBS_HANDLER(RXE_IB_METHOD_LOAD_VHCA)(struct uverbs_attr_bundle *attrs)
 {
@@ -733,32 +803,12 @@ UVERBS_HANDLER(RXE_IB_METHOD_LOAD_VHCA)(struct uverbs_attr_bundle *attrs)
 		goto out_stream;
 	}
 
-	err = rxe_vhca_validate_contexts(stream->data, stream->length);
+	err = rxe_vhca_install_image(rxe, stream->data, stream->length);
 	if (err)
 		goto out_stream;
 
-	mutex_lock(&rxe->vhca_lock);
-	if (rxe->vhca_image) {
-		err = -EBUSY;
-		goto out_vhca;
-	}
-
-	rxe->vhca_image = stream->data;
-	rxe->vhca_image_length = stream->length;
-	err = rxe_vhca_index_contexts(rxe);
-	if (!err)
-		err = rxe_vhca_bind_preloaded_contexts(rxe);
-	if (err) {
-		rxe_vhca_clear_contexts(rxe);
-		rxe->vhca_image = NULL;
-		rxe->vhca_image_length = 0;
-		goto out_vhca;
-	}
 	stream->data = NULL;
 	stream->committed = true;
-	err = 0;
-out_vhca:
-	mutex_unlock(&rxe->vhca_lock);
 out_stream:
 	mutex_unlock(&stream->lock);
 	return err;

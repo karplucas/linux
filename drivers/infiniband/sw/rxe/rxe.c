@@ -210,50 +210,72 @@ void rxe_set_mtu(struct rxe_dev *rxe, unsigned int ndev_mtu)
 }
 
 static struct rdma_link_ops rxe_link_ops;
+static DEFINE_MUTEX(rxe_newlink_lock);
 
 /* called by ifc layer to create new rxe device.
  * The caller should allocate memory for rxe by calling ib_alloc_device.
  */
 int rxe_add(struct rxe_dev *rxe, unsigned int mtu, const char *ibdev_name,
-			struct net_device *ndev)
+	    struct net_device *ndev, struct file *image)
 {
+	int err;
+
 	rxe_init(rxe, ndev);
 	rxe_set_mtu(rxe, mtu);
 	rxe->ib_dev.link_ops = &rxe_link_ops;
 
-	return rxe_register_device(rxe, ibdev_name, ndev);
+	if (image) {
+		err = rxe_vhca_load_file(rxe, image);
+		if (err)
+			goto dealloc;
+	}
+
+	err = rxe_net_init(ndev);
+	if (err)
+		goto dealloc;
+
+	err = rxe_register_device(rxe, ibdev_name, ndev);
+	if (err)
+		rxe_net_cleanup(ndev);
+	return err;
+
+dealloc:
+	/* Registration has yet to install the dealloc callback. */
+	rxe_dealloc(&rxe->ib_dev);
+	return err;
 }
 
-static int rxe_newlink(const char *ibdev_name, struct net_device *ndev)
+static int rxe_create_link(const char *ibdev_name, struct net_device *ndev,
+			   struct file *image)
 {
 	struct rxe_dev *rxe;
 	int err = 0;
 
 	if (is_vlan_dev(ndev)) {
 		rxe_err("rxe creation allowed on top of a real device only\n");
-		err = -EPERM;
-		goto err;
+		return -EPERM;
 	}
 
+	mutex_lock(&rxe_newlink_lock);
 	rxe = rxe_get_dev_from_net(ndev);
 	if (rxe) {
-		ib_device_put(&rxe->ib_dev);
 		rxe_err_dev(rxe, "already configured on %s\n", ndev->name);
+		ib_device_put(&rxe->ib_dev);
 		err = -EEXIST;
 		goto err;
 	}
 
-	err = rxe_net_init(ndev);
+	err = rxe_net_add(ibdev_name, ndev, image);
 	if (err)
-		return err;
-
-	err = rxe_net_add(ibdev_name, ndev);
-	if (err) {
 		rxe_err("failed to add %s\n", ndev->name);
-		goto err;
-	}
 err:
+	mutex_unlock(&rxe_newlink_lock);
 	return err;
+}
+
+static int rxe_newlink(const char *ibdev_name, struct net_device *ndev)
+{
+	return rxe_create_link(ibdev_name, ndev, NULL);
 }
 
 static int rxe_dellink(struct ib_device *dev)
@@ -266,6 +288,7 @@ static int rxe_dellink(struct ib_device *dev)
 static struct rdma_link_ops rxe_link_ops = {
 	.type = "rxe",
 	.newlink = rxe_newlink,
+	.newlink_restore = rxe_create_link,
 	.dellink = rxe_dellink,
 };
 

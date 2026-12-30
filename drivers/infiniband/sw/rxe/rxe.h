@@ -102,7 +102,7 @@
 void rxe_set_mtu(struct rxe_dev *rxe, unsigned int dev_mtu);
 
 int rxe_add(struct rxe_dev *rxe, unsigned int mtu, const char *ibdev_name,
-			struct net_device *ndev);
+	    struct net_device *ndev, struct file *image);
 
 void rxe_rcv(struct sk_buff *skb);
 

@@ -111,6 +111,7 @@ int rxe_vhca_read_record(struct rxe_vhca_reader *reader,
 			 struct rxe_vhca_record *record);
 int rxe_vhca_validate_contexts(const void *data, size_t length);
 int rxe_vhca_index_contexts(struct rxe_dev *rxe);
+int rxe_vhca_load_file(struct rxe_dev *rxe, struct file *image);
 void rxe_vhca_clear_contexts(struct rxe_dev *rxe);
 int rxe_vhca_bind_context(struct rxe_dev *rxe, struct rxe_ucontext *uc);
 void rxe_vhca_unbind_context(struct rxe_dev *rxe, u32 ufile_id);

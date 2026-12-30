@@ -611,7 +611,8 @@ const char *rxe_parent_name(struct rxe_dev *rxe, unsigned int port_num)
 	return ndev_name;
 }
 
-int rxe_net_add(const char *ibdev_name, struct net_device *ndev)
+int rxe_net_add(const char *ibdev_name, struct net_device *ndev,
+		struct file *image)
 {
 	int err;
 	struct rxe_dev *rxe = NULL;
@@ -622,7 +623,7 @@ int rxe_net_add(const char *ibdev_name, struct net_device *ndev)
 
 	ib_mark_name_assigned_by_user(&rxe->ib_dev);
 
-	err = rxe_add(rxe, ndev->mtu, ibdev_name, ndev);
+	err = rxe_add(rxe, ndev->mtu, ibdev_name, ndev, image);
 	if (err) {
 		ib_dealloc_device(&rxe->ib_dev);
 		return err;
@@ -644,17 +645,10 @@ static void rxe_sock_put(struct sock *sk,
 	}
 }
 
-void rxe_net_del(struct ib_device *dev)
+void rxe_net_cleanup(struct net_device *ndev)
 {
-	struct net_device *ndev;
 	struct sock *sk;
-	struct net *net;
-
-	ndev = ib_device_get_netdev(dev, 1);
-	if (!ndev)
-		return;
-
-	net = dev_net(ndev);
+	struct net *net = dev_net(ndev);
 
 	sk = rxe_ns_pernet_sk4(net);
 	if (sk)
@@ -663,7 +657,15 @@ void rxe_net_del(struct ib_device *dev)
 	sk = rxe_ns_pernet_sk6(net);
 	if (sk)
 		rxe_sock_put(sk, rxe_ns_pernet_set_sk6, net);
+}
 
+void rxe_net_del(struct ib_device *dev)
+{
+	struct net_device *ndev = ib_device_get_netdev(dev, 1);
+
+	if (!ndev)
+		return;
+	rxe_net_cleanup(ndev);
 	dev_put(ndev);
 }
 
