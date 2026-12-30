@@ -241,7 +241,7 @@ static int rxe_alloc_ucontext(struct ib_ucontext *ibuc, struct ib_udata *udata)
 					       sizeof(req)));
 		if (err)
 			return err;
-		if (req.flags & ~RXE_ALLOC_UCTX_RESTORE_MODE)
+		if (req.flags & ~(RXE_ALLOC_UCTX_RESTORE_MODE | RXE_ALLOC_UCTX_REQUIRE_IMAGE))
 			return -EOPNOTSUPP;
 		if (req.reserved)
 			return -EINVAL;
@@ -251,9 +251,15 @@ static int rxe_alloc_ucontext(struct ib_ucontext *ibuc, struct ib_udata *udata)
 			uc->restore_mode = true;
 			uc->migration_ufile_id = req.ufile_id;
 		}
+		if ((req.flags & RXE_ALLOC_UCTX_REQUIRE_IMAGE) && !uc->restore_mode)
+			return -EINVAL;
 	}
 
 	mutex_lock(&rxe->vhca_lock);
+	if ((req.flags & RXE_ALLOC_UCTX_REQUIRE_IMAGE) && !rxe->vhca_image) {
+		err = -ENODATA;
+		goto out;
+	}
 	if (rxe->vhca_source_suspended || (rxe->vhca_image && !uc->restore_mode)) {
 		err = -EBUSY;
 		goto out;

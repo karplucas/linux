@@ -57,6 +57,8 @@ enum {
  */
 enum {
 	RXE_ALLOC_UCTX_RESTORE_MODE = 1u << 0,
+	/* Require a loaded image when allocating a restore context. */
+	RXE_ALLOC_UCTX_REQUIRE_IMAGE = 1u << 1,
 };
 
 struct rxe_alloc_ucontext_req {
