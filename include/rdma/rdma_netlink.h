@@ -127,6 +127,8 @@ struct rdma_link_ops {
 	struct list_head list;
 	const char *type;
 	int (*newlink)(const char *ibdev_name, struct net_device *ndev);
+	int (*newlink_restore)(const char *ibdev_name, struct net_device *ndev,
+			       struct file *image);
 	int (*dellink)(struct ib_device *dev);
 };
 

@@ -30,6 +30,7 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <linux/file.h>
 #include <linux/module.h>
 #include <linux/pid.h>
 #include <linux/pid_namespace.h>
@@ -87,6 +88,7 @@ static const struct nla_policy nldev_policy[RDMA_NLDEV_ATTR_MAX] = {
 	[RDMA_NLDEV_ATTR_LID]			= { .type = NLA_U32 },
 	[RDMA_NLDEV_ATTR_LINK_TYPE]		= { .type = NLA_NUL_STRING,
 					.len = IFNAMSIZ },
+	[RDMA_NLDEV_ATTR_RESTORE_IMAGE_FD]	= { .type = NLA_S32 },
 	[RDMA_NLDEV_ATTR_LMC]			= { .type = NLA_U8 },
 	[RDMA_NLDEV_ATTR_NDEV_INDEX]		= { .type = NLA_U32 },
 	[RDMA_NLDEV_ATTR_NDEV_NAME]		= { .type = NLA_NUL_STRING,
@@ -1930,11 +1932,13 @@ EXPORT_SYMBOL(rdma_link_unregister);
 static int nldev_newlink(struct sk_buff *skb, struct nlmsghdr *nlh,
 			  struct netlink_ext_ack *extack)
 {
+	bool restore = RDMA_NL_GET_OP(nlh->nlmsg_type) == RDMA_NLDEV_CMD_NEWLINK_RESTORE;
 	struct nlattr *tb[RDMA_NLDEV_ATTR_MAX];
 	char ibdev_name[IB_DEVICE_NAME_MAX];
 	const struct rdma_link_ops *ops;
 	char ndev_name[IFNAMSIZ];
 	struct net_device *ndev;
+	struct file *image = NULL;
 	char type[IFNAMSIZ];
 	int err;
 
@@ -1942,6 +1946,8 @@ static int nldev_newlink(struct sk_buff *skb, struct nlmsghdr *nlh,
 			    nldev_policy, extack);
 	if (err || !tb[RDMA_NLDEV_ATTR_DEV_NAME] ||
 	    !tb[RDMA_NLDEV_ATTR_LINK_TYPE] || !tb[RDMA_NLDEV_ATTR_NDEV_NAME])
+		return -EINVAL;
+	if (restore != !!tb[RDMA_NLDEV_ATTR_RESTORE_IMAGE_FD])
 		return -EINVAL;
 
 	nla_strscpy(ibdev_name, tb[RDMA_NLDEV_ATTR_DEV_NAME],
@@ -1957,6 +1963,14 @@ static int nldev_newlink(struct sk_buff *skb, struct nlmsghdr *nlh,
 	if (!ndev)
 		return -ENODEV;
 
+	if (restore) {
+		image = fget(nla_get_s32(tb[RDMA_NLDEV_ATTR_RESTORE_IMAGE_FD]));
+		if (!image) {
+			dev_put(ndev);
+			return -EBADF;
+		}
+	}
+
 	down_read(&link_ops_rwsem);
 	ops = link_ops_get(type);
 #ifdef CONFIG_MODULES
@@ -1967,8 +1981,16 @@ static int nldev_newlink(struct sk_buff *skb, struct nlmsghdr *nlh,
 		ops = link_ops_get(type);
 	}
 #endif
-	err = ops ? ops->newlink(ibdev_name, ndev) : -EINVAL;
+	if (!ops)
+		err = -EINVAL;
+	else if (restore)
+		err = ops->newlink_restore ?
+			ops->newlink_restore(ibdev_name, ndev, image) : -EOPNOTSUPP;
+	else
+		err = ops->newlink(ibdev_name, ndev);
 	up_read(&link_ops_rwsem);
+	if (image)
+		fput(image);
 	dev_put(ndev);
 
 	return err;
@@ -3106,6 +3128,10 @@ static const struct rdma_nl_cbs nldev_cb_table[RDMA_NLDEV_NUM_OPS] = {
 		.flags = RDMA_NL_ADMIN_PERM,
 	},
 	[RDMA_NLDEV_CMD_NEWLINK] = {
+		.doit = nldev_newlink,
+		.flags = RDMA_NL_ADMIN_PERM,
+	},
+	[RDMA_NLDEV_CMD_NEWLINK_RESTORE] = {
 		.doit = nldev_newlink,
 		.flags = RDMA_NL_ADMIN_PERM,
 	},

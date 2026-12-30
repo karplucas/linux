@@ -312,6 +312,9 @@ enum rdma_nldev_command {
 
 	RDMA_NLDEV_CMD_FRMR_POOLS_SET,
 
+	/* Create a link with a migration image loaded before registration. */
+	RDMA_NLDEV_CMD_NEWLINK_RESTORE,
+
 	RDMA_NLDEV_NUM_OPS
 };
 
@@ -664,6 +667,9 @@ enum rdma_nldev_attr {
 	 * the QP dump, each with RDMA_NLDEV_ATTR_RES_SRQN.
 	 */
 	RDMA_NLDEV_ATTR_RES_SRQ_QPS_OMITTED,	/* u8 */
+
+	/* NEWLINK_RESTORE: readable regular-file descriptor in the sender. */
+	RDMA_NLDEV_ATTR_RESTORE_IMAGE_FD,	/* s32 */
 
 	/*
 	 * Always the end
